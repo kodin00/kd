@@ -233,6 +233,40 @@ pub mod testing {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// A `codex app-server` as a shell script. The code in `turn` runs for every turn, with the
+    /// request in `$line`; `say` sends a line, and `continue` skips the regular end of the turn.
+    /// Arguments and requests are logged in the working directory.
+    pub fn codex_server(turn: &str) -> String {
+        let done = codex_note(
+            "turn/completed",
+            r#""turn":{"id":"turn-1","status":"completed","error":null}"#,
+        );
+        format!(
+            r#"say() {{ printf '%s\n' "$1"; }}
+echo "$@" >> codex.args
+while read -r line; do
+printf '%s\n' "$line" >> codex.log
+id=$(printf '%s' "$line" | sed 's/^{{"id":\([0-9]*\).*/\1/')
+case "$line" in
+*'"method":"initialize"'*) say '{{"id":'$id',"result":{{}}}}' ;;
+*'"method":"account/read"'*) say '{{"id":'$id',"result":{{"account":{{"type":"chatgpt"}},"requiresOpenaiAuth":true}}}}' ;;
+*'"method":"thread/start"'*) say '{{"id":'$id',"result":{{"thread":{{"id":"x-1"}},"model":"gpt-6.2-sol"}}}}' ;;
+*'"method":"thread/resume"'*) say '{{"id":'$id',"result":{{"thread":{{"id":"x-1"}},"model":"gpt-6.2-sol"}}}}' ;;
+*'"method":"turn/start"'*) say '{{"id":'$id',"result":{{"turn":{{"id":"turn-1"}}}}}}'
+{turn}
+{done} ;;
+esac
+done"#
+        )
+    }
+
+    /// Shell code for [`codex_server`] that sends a notification about its thread and turn.
+    pub fn codex_note(method: &str, fields: &str) -> String {
+        format!(
+            r#"say '{{"method":"{method}","params":{{"threadId":"x-1","turnId":"turn-1",{fields}}}}}'"#
+        )
+    }
+
     /// A launch whose CLI is the given script.
     pub fn launch(provider: ProviderId, dir: &Path, body: &str) -> Launch {
         let bin = dir.join("bin").join(provider.default_bin());
