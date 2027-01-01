@@ -152,7 +152,7 @@ fn fold(item: &Item, key: CacheKey, theme: &Theme) -> Vec<Line<'static>> {
             )
         }
         Item::Text(text) => indent(
-            markdown::render(&clean(text), width.saturating_sub(2).max(1), theme),
+            markdown::render(&clean(text), width.saturating_sub(2).max(1)),
             Span::raw("  "),
         ),
         Item::Thought(text) => thought(text, key, theme),
@@ -228,8 +228,7 @@ fn fold(item: &Item, key: CacheKey, theme: &Theme) -> Vec<Line<'static>> {
                 ),
             ]);
             let bar = Span::styled("  │ ", ink(color.mix(theme.bg, 0.4)));
-            let mut report =
-                markdown::render(&clean(summary), width.saturating_sub(4).max(1), theme);
+            let mut report = markdown::render(&clean(summary), width.saturating_sub(4).max(1));
             if report.len() > MAX_REPORT {
                 let more = report.len() - MAX_REPORT;
                 report.truncate(MAX_REPORT);
@@ -311,7 +310,7 @@ fn notice(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
             let titled =
                 !line.starts_with(' ') && all.get(n + 1).is_some_and(|l| l.starts_with("  "));
             let span = if diff {
-                markdown::diff_line(line, theme)
+                markdown::diff_line(line)
             } else if titled {
                 Span::styled(
                     (*line).to_string(),
@@ -415,7 +414,7 @@ mod tests {
             "· ✗",
             "⌕ Grep  x ···",
             "⣷",
-            "◢ Done",
+            "Done",
             "all good",
             "▣ image  out/a.png",
             "◢◤ sent ▲ tukang  Antigravity · m1",
@@ -528,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn notices_keep_their_layout_and_diffs_get_colour() {
+    fn notices_keep_their_layout_and_diffs_stand_out() {
         let (mut app, now) = app();
         for text in [
             "Crew\n  mandor  claude",
@@ -537,11 +536,11 @@ mod tests {
             app.on_event(EngineEvent::Notice { text: text.into() }, now);
         }
         assert!(screen(&app, 80, 24, now).contains("┆   mandor  claude"));
-        let green = frame(&app, 80, 24, now)
+        let bright = frame(&app, 80, 24, now)
             .content
             .iter()
-            .any(|cell| cell.symbol() == "y" && cell.fg == app.theme.ok.into());
-        assert!(green);
+            .any(|cell| cell.symbol() == "y" && cell.fg == crate::tui::theme::FG);
+        assert!(bright);
     }
 
     #[test]

@@ -8,6 +8,14 @@ use ratatui::{
 
 use crate::config::{Mode, ProviderId};
 
+pub const FG: Color = Color::Rgb(237, 237, 237);
+/// Secondary text.
+pub const MUTED: Color = Color::Rgb(154, 154, 154);
+/// Rules and gutters.
+pub const RULE: Color = Color::Rgb(64, 64, 64);
+/// The accent where it is text, light enough to read on black.
+pub const LILAC: Color = Color::Rgb(139, 92, 246);
+
 /// One truecolor value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
@@ -277,8 +285,14 @@ pub const fn glyph(id: ProviderId) -> &'static str {
 
 /// Foreground-only style, the most common thing to want.
 #[must_use]
-pub fn ink(color: Rgb) -> Style {
+pub fn ink(color: impl Into<Color>) -> Style {
     Style::new().fg(color.into())
+}
+
+/// Bold text in a colour.
+#[must_use]
+pub const fn bold(color: Color) -> Style {
+    Style::new().fg(color).add_modifier(Modifier::BOLD)
 }
 
 /// A solid chip: dark text on a colour.
