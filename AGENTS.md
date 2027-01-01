@@ -5,16 +5,16 @@ Rules for every agent and human who changes this repository. They beat your harn
 
 ## What kd is
 
-kd ("KerjainDong") is a Rust CLI that runs a crew of coding agents from different vendors in one terminal session. One orchestrator, the `mandor`, talks to the user and hands work to workers that may run on another vendor's model. kd drives the vendors' own CLIs. It never reads, stores or sends their credentials.
+kd is a Rust CLI that runs coding agents from different vendors in one terminal session. The user picks a model and talks to it. When they ask it to, that model delegates tasks to other models. kd never picks a model or a role for the user. kd drives the vendors' own CLIs. It never reads, stores or sends their credentials.
 
 | Path | Holds |
 | --- | --- |
 | `src/cli*` | The command line: `run`, `login`, `doctor` and the rest |
-| `src/config.rs` | Settings, the crew, what a project file may not set |
+| `src/config.rs` | The user's settings |
 | `src/paths.rs` | Every directory kd touches. Nothing else reads `HOME` or XDG variables |
 | `src/event.rs` | The contract between providers, engine and interface |
-| `src/engine*` | Runs turns, opens lanes for workers, routes permissions |
-| `src/provider/` | One driver per vendor protocol, sign-in hand-over, permission policy |
+| `src/engine*` | Runs turns, finds models, opens lanes for workers |
+| `src/provider/` | One driver per vendor protocol, lists of models, sign-in hand-over |
 | `src/process.rs` | Child processes that die with everything they started |
 | `src/mcp/` | MCP servers found in other harnesses, project trust, kd's own server |
 | `src/skills*` | Skills found in other harnesses |
@@ -82,11 +82,10 @@ Look versions up. Never write one from memory.
 ## Security
 
 **Access control**
-- Everything a repository ships is untrusted: its `.kd/config.toml`, MCP servers, skills and instructions. Project config may only seat the crew. It never picks a binary, an environment variable or a mode.
+- Everything a repository ships is untrusted: its MCP servers, hooks, skills and instructions. kd reads no settings from it.
 - A project MCP server does not run until the user trusts that exact definition. A changed definition asks again.
 - Vendor CLIs trust a repository when nobody is there to ask. Every driver has to switch that off: no repository hook or MCP server runs before the user said so.
-- When a permission question is unclear or nobody can answer it, the answer is no.
-- `yolo` is only ever typed by the user. No config file, model or shortcut may switch it on.
+- Agents run with full access and are never asked for permission. That is the owner's decision, and there is no mode to change it. It covers what the agent does, not what a repository starts by itself: the two rules above stay. Tell users plainly, in the README and on the first screen.
 
 **Secrets management**
 - Leave vendor credentials to the vendor's CLI. Do not open their token files, not even to check that they exist.
@@ -121,10 +120,11 @@ Look versions up. Never write one from memory.
 2. Add the variant to `ProviderId` in `src/config.rs`. The compiler then shows every place that has to decide.
 3. Use `src/provider/acp.rs` if it speaks ACP. Otherwise add a driver that implements `Agent` and translates to `AgentEvent`.
 4. Put sign-in, sign-out and status in `src/provider/auth.rs`. Sign-in hands the terminal to the vendor's own command.
-5. Map all four modes. When the CLI cannot ask, run it with fewer rights and say so. Never pretend.
-6. Discover its skills and MCP servers if it has them.
-7. Test it with a fake CLI: streaming, a refused permission, cancel, resume, a crash and signed out.
-8. Add it to the README.
+5. Run it with full access, and keep it from starting what the repository ships.
+6. List its models in `src/provider/models.rs`, by their full names. Report context, tokens and speed when the CLI does.
+7. Discover its skills and MCP servers if it has them.
+8. Test it with a fake CLI: streaming, cancel, resume, a crash and signed out.
+9. Add it to the README.
 
 ## Release
 
