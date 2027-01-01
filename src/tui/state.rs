@@ -903,7 +903,6 @@ impl App {
         self.follow();
         match action {
             Command::Help => self.mandor_mut().push(Item::Notice(command::help())),
-            Command::Theme(name) => self.theme = Theme::named(&name),
             Command::Act(UiAction::Prompt(text)) if self.turn.is_some() => {
                 self.queue.push_back(text);
             }
@@ -1215,8 +1214,6 @@ mod tests {
         assert!(
             matches!(&app.mandor().entries.last().unwrap().item, Item::Notice(t) if t.contains("/undo"))
         );
-        send(&mut app, "/theme kopi", now);
-        assert_eq!(app.theme.name, "kopi");
         assert_eq!(send(&mut app, "/mcp", now), [UiAction::Show("mcp".into())]);
         assert!(send(&mut app, "/wat", now).is_empty());
         assert!(app.flash.as_deref().unwrap().contains("/wat"));

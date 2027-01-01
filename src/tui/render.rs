@@ -540,8 +540,8 @@ mod tests {
             press(&mut app, KeyCode::Down, now);
         }
         let text = screen(&app, 80, 24, now);
-        assert!(text.contains(" ◢ /theme"), "{text}");
-        assert!(text.contains("Change the colours") && !text.contains("/help"));
+        assert!(text.contains("/quit"), "{text}");
+        assert!(!text.contains("/help"));
     }
 
     #[test]
@@ -591,7 +591,7 @@ mod tests {
     fn colour_depth_and_themes_apply_to_the_whole_frame() {
         let (mut app, now) = app();
         for theme in ["neon-jakarta", "batik", "kopi"] {
-            send(&mut app, &format!("/theme {theme}"), now);
+            app.theme = crate::tui::theme::Theme::named(theme);
             let bg = app.theme.bg.into();
             assert_eq!(frame(&app, 120, 30, now)[(1, 25)].bg, bg);
         }

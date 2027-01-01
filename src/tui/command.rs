@@ -5,13 +5,10 @@ use crate::{
     event::UiAction,
 };
 
-use super::theme::THEMES;
-
 /// What a line in the composer means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Help,
-    Theme(String),
     Act(UiAction),
 }
 
@@ -25,7 +22,7 @@ const fn spec(name: &'static str, args: &'static str, about: &'static str) -> Sp
     Spec { name, args, about }
 }
 
-const COMMANDS: [Spec; 11] = [
+const COMMANDS: [Spec; 10] = [
     spec("help", "", "Show commands and keys"),
     spec("mode", "<plan|ask|edits|yolo>", "Set what the crew may do"),
     spec(
@@ -39,7 +36,6 @@ const COMMANDS: [Spec; 11] = [
     spec("diff", "", "Show what changed in the project"),
     spec("undo", "", "Restore files to before the last prompt"),
     spec("new", "", "Start a new session"),
-    spec("theme", "<name>", "Change the colours"),
     spec("quit", "", "Leave kd"),
 ];
 
@@ -79,8 +75,6 @@ pub fn parse(text: &str, skills: &[String]) -> Result<Command, String> {
         "skills" | "mcp" | "usage" | "diff" => show(name),
         "undo" => Ok(Command::Act(UiAction::Undo)),
         "new" => Ok(Command::Act(UiAction::NewSession)),
-        "theme" if THEMES.iter().any(|theme| theme.name == args) => Ok(Command::Theme(args.into())),
-        "theme" => Err(format!("themes: {}", THEMES.map(|t| t.name).join(", "))),
         "quit" => Ok(Command::Act(UiAction::Quit)),
         _ if skills.iter().any(|skill| skill == name) => {
             Ok(Command::Act(UiAction::Prompt(text.to_string())))
@@ -117,10 +111,6 @@ pub fn complete(text: &str, skills: &[String], crew: &[(String, String)]) -> Vec
         })
     };
     match name {
-        "theme" => THEMES
-            .iter()
-            .filter_map(|theme| pick(theme.name, theme.about))
-            .collect(),
         // Yolo is left out on purpose: it has to be typed.
         "mode" => [
             (Mode::Plan, "read only"),
@@ -224,7 +214,6 @@ mod tests {
     #[test]
     fn every_command_maps_to_its_action() {
         assert_eq!(parse("/help", &[]), Ok(Command::Help));
-        assert_eq!(parse("/theme kopi", &[]), Ok(Command::Theme("kopi".into())));
         assert_eq!(act("/mode yolo"), UiAction::SetMode(Mode::Yolo));
         assert_eq!(act("/crew"), UiAction::Show("crew".into()));
         assert_eq!(
@@ -250,8 +239,7 @@ mod tests {
             ("/", "unknown command /"),
             ("/mode", "usage"),
             ("/mode fast", "unknown mode"),
-            ("/theme", "neon-jakarta, batik, kopi"),
-            ("/theme pink", "themes"),
+            ("/theme kopi", "unknown command /theme"),
             ("/crew tukang", "usage"),
             ("/undo everything", "takes no arguments"),
         ] {
@@ -279,11 +267,11 @@ mod tests {
     fn completion_offers_commands_skills_and_arguments() {
         assert_eq!(inserts("/").len(), COMMANDS.len() + 2);
         assert_eq!(inserts("/de"), ["/deploy "]);
-        assert_eq!(inserts("/th"), ["/theme "]);
-        assert_eq!(inserts("/theme b"), ["/theme batik"]);
+        assert_eq!(inserts("/mo"), ["/mode "]);
+        assert_eq!(inserts("/mode e"), ["/mode edits"]);
         assert_eq!(inserts("/crew ma"), ["/crew mandor="]);
         assert_eq!(inserts("/crew mandor=k"), ["/crew mandor=kiro"]);
-        for none in ["hi", "/help x", "/usr/bin", "/theme batik", "/de\n"] {
+        for none in ["hi", "/help x", "/usr/bin", "/mode edits", "/de\n"] {
             assert!(inserts(none).is_empty(), "{none}");
         }
     }
