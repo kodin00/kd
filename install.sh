@@ -257,7 +257,7 @@ path_advice() {
 
 next_steps() {
     say ""
-    say "${green}Beres!${reset} $installed is in $install_dir/kd"
+    say "${green}Beres!${reset} ${installed:-kd} is in $install_dir/kd"
     path_advice
     say ""
     say "Next:"
