@@ -1,5 +1,3 @@
-<p align="center"><img src="docs/images/welcome.png" alt="The kd welcome screen: a neon kd logo on a batik pattern, with the crew listed below" width="820"></p>
-
 <h1 align="center">kd</h1>
 <p align="center"><b>KerjainDong.</b> One terminal, a whole crew of coding agents.</p>
 <p align="center"><sub>Classification: PUBLIC</sub></p>
@@ -31,7 +29,7 @@ kd drives the official CLI of each vendor, so install the ones you want to use. 
 
 ## The crew
 
-<p align="center"><img src="docs/images/crew.png" alt="The mandor hands out three tasks; the board on the right shows every worker live" width="820"></p>
+<p align="center"><img src="docs/images/crew.png" alt="The mandor hands out three tasks; a small box in the top right corner shows what each worker is doing" width="820"></p>
 
 | Seat | Default | Job |
 | --- | --- | --- |
@@ -86,7 +84,7 @@ Codex is the exception: it cannot ask in the mode kd uses, so its own sandbox de
 | Esc | Stop the turn |
 | Shift+drag | Select text |
 
-`/undo` puts your files back to before the last prompt. `/diff`, `/usage`, `/theme`, `/new` and `/help` do what they say. Themes: `neon-jakarta`, `batik`, `kopi`.
+`/undo` puts your files back to before the last prompt. `/diff`, `/usage`, `/new` and `/help` do what they say.
 
 ```sh
 kd -c                                  # continue the last session here
