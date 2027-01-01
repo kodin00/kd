@@ -8,5 +8,6 @@ pub mod mcp;
 pub mod paths;
 pub mod process;
 pub mod provider;
+pub mod session;
 pub mod skills;
 pub mod tui;
