@@ -46,26 +46,26 @@ fn rejects(message: &str, why: &str) {
 
 #[test]
 fn takes_conventional_subjects() {
-    accepts("feat: seat the crew");
+    accepts("feat: pick a model");
     accepts("fix(tui): keep the cursor in view\n\nIt ran off the bottom.");
     accepts("refactor(mcp/catalog)!: drop the old format");
     accepts("Merge branch 'wt/tooling'");
-    accepts("Revert \"feat: seat the crew\"\n\nThis reverts commit 0000000.");
+    accepts("Revert \"feat: pick a model\"\n\nThis reverts commit 0000000.");
 }
 
 #[test]
 fn refuses_other_subjects() {
     for subject in [
         "wip",
-        "Feat: seat the crew",
-        "feat:seat the crew",
+        "Feat: pick a model",
+        "feat:pick a model",
         "feat: ",
         "feature: x",
         "fixup! feat: x",
     ] {
         rejects(subject, "Conventional Commit");
     }
-    rejects("feat: seat the crew.", "full stop");
+    rejects("feat: pick a model.", "full stop");
     rejects(&format!("feat: {}", "x".repeat(100)), "100 characters");
     rejects("\n\n", "empty");
 }
