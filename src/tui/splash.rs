@@ -365,3 +365,64 @@ pub fn gradient(text: &str, theme: &Theme) -> Line<'static> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::{state::SPLASH, testing::*};
+
+    #[test]
+    fn letters_are_aligned() {
+        assert!(LETTERS.iter().all(|row| row.len() == 29));
+        assert!(lit(0, 0) && !lit(-1, 0) && !lit(0, -1) && !lit(29, 0) && !lit(0, 16));
+    }
+
+    #[test]
+    fn the_motif_repeats_and_is_symmetric() {
+        for (x, y) in [(3, 5), (11, 2), (16, 0), (30, 9)] {
+            assert_eq!(wax(x, y), wax(x + 2 * KAWUNG, y));
+            assert_eq!(wax(x, y), wax(x + KAWUNG, y + KAWUNG));
+            assert_eq!(wax(x, y), wax(-x, y));
+            assert_eq!(wax(x, y), wax(y, x));
+        }
+        assert!(wax(0, 0));
+    }
+
+    #[test]
+    fn the_welcome_screen_opens_up() {
+        let (app, now) = app();
+        let first = screen(&app, 120, 36, now);
+        assert!(!first.contains("K E R J A I N") && !first.contains('█'));
+        let middle = screen(&app, 120, 36, now + SPLASH / 2);
+        let last = screen(&app, 120, 36, now + SPLASH);
+        let ink = |text: &str| text.chars().filter(|c| *c == '█').count();
+        assert!(ink(&first) < ink(&middle) && ink(&middle) < ink(&last));
+        for part in [
+            "K E R J A I N   D O N G",
+            "just get it done",
+            "! boot warning",
+            "Claude Code · opus",
+            "Type a job",
+        ] {
+            assert!(last.contains(part), "{part}\n{last}");
+        }
+    }
+
+    #[test]
+    fn the_welcome_screen_drops_what_does_not_fit() {
+        let (app, now) = app();
+        let now = now + SPLASH;
+        let small = screen(&app, 80, 24, now);
+        assert!(small.contains('█') && small.contains("boot warning"));
+        let tiny = screen(&app, 30, 12, now);
+        assert!(!tiny.contains('█') && tiny.contains("K E R J A I N"));
+        assert!(screen(&app, 20, 12, now).contains("kd"));
+    }
+
+    #[test]
+    fn a_strange_crew_is_left_out() {
+        let (mut app, now) = app();
+        app.crew = vec![("odd".into(), "llama".into())];
+        assert!(!screen(&app, 80, 30, now + SPLASH).contains("odd"));
+    }
+}
