@@ -451,3 +451,204 @@ pub fn strip(app: &App, area: Rect, buf: &mut Buffer, now: Instant) {
         x = x.saturating_add(line.width() as u16);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        event::{AgentEvent, EngineEvent, PermissionRequest, ToolKind, Usage},
+        tui::testing::*,
+    };
+
+    fn busy(lanes: u32) -> (App, Instant) {
+        let (mut app, now) = app();
+        send(&mut app, "go", now);
+        for id in 1..=lanes {
+            open(&mut app, id, "tukang", now);
+        }
+        (app, now)
+    }
+
+    #[test]
+    fn every_lane_gets_a_card() {
+        let (mut app, now) = busy(2);
+        agent(
+            &mut app,
+            1,
+            AgentEvent::ToolStart {
+                id: "1".into(),
+                name: "Bash".into(),
+                detail: "cargo test".into(),
+            },
+            now,
+        );
+        agent(
+            &mut app,
+            1,
+            AgentEvent::Usage {
+                usage: Usage {
+                    input_tokens: 1200,
+                    output_tokens: 300,
+                    ..Usage::default()
+                },
+            },
+            now,
+        );
+        close(&mut app, 2, LaneStatus::Done, now + secs(5));
+        let text = screen(&app, 120, 36, now + secs(65));
+        for part in [
+            "PAPAN KRU",
+            "2 working",
+            "✺ Claude Code  opus",
+            "▲ Antigravity  m1",
+            "❯ Bash cargo test",
+            "1.5k tok",
+            "1:05",
+            "✓ 0:05",
+            "beres",
+            "◈ pengawas  kiro",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+    }
+
+    #[test]
+    fn cards_shrink_and_then_get_counted() {
+        let (app, now) = busy(8);
+        let text = screen(&app, 120, 36, now);
+        assert_eq!(text.matches("▌⣷ tukang").count(), 5, "{text}");
+        let text = screen(&app, 120, 14, now);
+        assert!(text.contains("more, Tab to look"), "{text}");
+    }
+
+    #[test]
+    fn narrow_windows_get_a_strip() {
+        let (app, now) = busy(1);
+        let text = screen(&app, 80, 24, now);
+        let strip = text.lines().nth(1).unwrap();
+        assert!(!text.contains("PAPAN KRU"));
+        assert!(strip.contains("✺ mandor") && strip.contains("▲ tukang"));
+        let (app, now) = busy(9);
+        let text = screen(&app, 60, 24, now);
+        assert!(text.lines().nth(1).unwrap().contains('+'));
+    }
+
+    #[test]
+    fn a_lane_that_waits_for_the_user_says_so() {
+        let (mut app, now) = busy(1);
+        let (reply, _answer) = std::sync::mpsc::channel();
+        app.on_event(
+            EngineEvent::Permission {
+                lane: 1,
+                request: PermissionRequest {
+                    title: "Bash".into(),
+                    detail: "ls".into(),
+                    kind: ToolKind::Execute,
+                },
+                reply,
+            },
+            now,
+        );
+        assert!(screen(&app, 80, 24, now).contains("needs your OK"));
+        assert!(screen(&app, 140, 50, now).contains("needs your OK"));
+    }
+
+    #[test]
+    fn endings_read_differently() {
+        let (mut app, now) = busy(3);
+        close(&mut app, 1, LaneStatus::Done, now);
+        close(&mut app, 2, LaneStatus::Failed, now);
+        close(&mut app, 3, LaneStatus::Cancelled, now);
+        app.focus = 2;
+        let text = screen(&app, 120, 40, now);
+        for part in ["beres", "failed", "stopped", "✗ 0:00", "■ 0:00", "▸ tukang"] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+    }
+
+    #[test]
+    fn activity_follows_the_last_event() {
+        let (mut app, now) = busy(1);
+        let mut after = |event: AgentEvent| {
+            agent(&mut app, 1, event, now);
+            activity(app.lane(1).unwrap())
+        };
+        assert_eq!(
+            after(AgentEvent::Text {
+                text: "one\n**two** `x`\n\n".into()
+            }),
+            "two x"
+        );
+        assert_eq!(after(AgentEvent::Thought { text: "hm".into() }), "∴ hm");
+        assert_eq!(
+            after(AgentEvent::Image {
+                path: "a.png".into()
+            }),
+            "▣ a.png"
+        );
+        assert_eq!(after(AgentEvent::Notice { text: "n".into() }), "");
+        let (mut app, now) = busy(1);
+        assert_eq!(activity(app.lane(1).unwrap()), "the job");
+        assert_eq!(activity(app.mandor()), "◢◤ sent tukang");
+        close(&mut app, 1, LaneStatus::Done, now);
+        assert_eq!(activity(app.mandor()), "tukang reported back");
+        app.on_event(
+            EngineEvent::TurnFinished {
+                error: Some("no login".into()),
+            },
+            now,
+        );
+        assert_eq!(activity(app.mandor()), "no login");
+    }
+
+    #[test]
+    fn tools_get_fitting_glyphs() {
+        for (name, glyph) in [
+            ("Edit", "✎"),
+            ("apply_patch", "✎"),
+            ("Image generation", "▣"),
+            ("Bash", "❯"),
+            ("WebSearch", "⌕"),
+            ("Read", "◎"),
+            ("delegate", "◢"),
+            ("mystery", "◇"),
+        ] {
+            assert_eq!(tool_glyph(name), glyph, "{name}");
+        }
+    }
+
+    #[test]
+    fn verbs_rotate() {
+        let (app, now) = busy(1);
+        let lane = app.lane(1).unwrap();
+        assert_ne!(verb(lane, now), verb(lane, now + secs(4)));
+        assert_ne!(verb(lane, now), verb(app.mandor(), now));
+    }
+
+    #[test]
+    fn a_working_card_moves_and_a_resting_one_does_not() {
+        let (mut app, now) = busy(1);
+        assert_ne!(
+            frame(&app, 120, 36, now + secs(2)),
+            frame(&app, 120, 36, now + ms(2400))
+        );
+        close(&mut app, 1, LaneStatus::Done, now);
+        app.on_event(EngineEvent::TurnFinished { error: None }, now);
+        assert_eq!(
+            frame(&app, 120, 36, now + secs(2)),
+            frame(&app, 120, 36, now + secs(3))
+        );
+    }
+
+    #[test]
+    fn outlines_need_room() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 3, 3));
+        outline(&mut buf, Rect::new(0, 0, 1, 3), |_| Rgb(1, 1, 1));
+        assert_eq!(buf, Buffer::empty(Rect::new(0, 0, 3, 3)));
+        outline(&mut buf, Rect::new(0, 0, 3, 3), |at| {
+            assert!((0.0..1.0).contains(&at));
+            Rgb(1, 1, 1)
+        });
+        assert_eq!(buf[(2, 2)].symbol(), "╯");
+    }
+}
