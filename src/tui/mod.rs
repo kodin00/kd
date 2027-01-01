@@ -76,7 +76,7 @@ trait Input {
 
 /// The longest the loop sleeps, and so the longest an engine event waits when nothing moves.
 const IDLE: Duration = Duration::from_millis(50);
-/// The same while the crew works, which caps streaming at about thirty frames a second.
+/// The same while an agent works, which caps streaming at about thirty frames a second.
 const BUSY: Duration = Duration::from_millis(33);
 /// Engine events and key presses applied per frame, so neither can starve the other.
 const BATCH: usize = 512;
