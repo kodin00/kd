@@ -5,6 +5,7 @@
 //! [`AgentEvent`]s. This is the approach T3 Code takes.
 
 pub mod auth;
+pub mod policy;
 
 use std::{collections::BTreeMap, path::PathBuf};
 
