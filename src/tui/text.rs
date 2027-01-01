@@ -271,7 +271,7 @@ mod tests {
             ("dangling \x1b", "dangling "),
             ("\x1b]never closed\nnext", "never closed\nnext"),
             ("\x1b[31", ""),
-            ("sepeda 🚲 é", "sepeda 🚲 é"),
+            ("bike 🚲 é", "bike 🚲 é"),
         ] {
             let got = clean(raw);
             assert_eq!(got, want, "{raw:?}");
@@ -293,8 +293,8 @@ mod tests {
 
     #[test]
     fn words_fold_at_spaces() {
-        assert_eq!(folded("gas pol aja", 7, Fold::Words), ["gas pol", "aja"]);
-        assert_eq!(folded("gas polaja", 7, Fold::Words), ["gas ", "polaja"]);
+        assert_eq!(folded("one two six", 7, Fold::Words), ["one two", "six"]);
+        assert_eq!(folded("one twosix", 7, Fold::Words), ["one ", "twosix"]);
         assert_eq!(folded("abcdefgh", 3, Fold::Words), ["abc", "def", "gh"]);
         assert_eq!(folded("", 3, Fold::Words), [""]);
     }

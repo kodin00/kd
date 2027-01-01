@@ -3,55 +3,133 @@
 //! `cargo run --example tui_demo`, then send any prompt. Nothing is executed.
 
 use std::{
-    sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    },
     thread,
     time::Duration,
 };
 
 use kd::{
-    config::{Config, ProviderId},
-    event::{AgentEvent, EngineEvent, LaneId, LaneStatus, MAIN, UiAction, Usage},
+    config::ProviderId,
+    event::{AgentEvent, EngineEvent, LaneId, LaneStatus, MAIN, ModelInfo, UiAction, Usage},
     tui::{Boot, run},
 };
 
-const PLAN: &str = "On it. Three jobs, three people:\n\n\
-    - **tukang** builds the login form and its tests\n\
-    - **seniman** draws the hero image\n\
-    - **pengawas** reads the auth code while they work\n\n\
+const PLAN: &str = "On it. Two jobs that do not touch each other:\n\n\
+    - **Gemini 4 Neon** builds the login form and its tests\n\
+    - **GPT-6.2-Sol** draws the hero image\n\n\
     The session check lives in `src/auth/session.rs`. It compares raw strings today, \
-    so I will have it fixed along the way:\n\n\
+    so I will fix that myself:\n\n\
     ```rust\n\
     pub fn verify(token: &str, now: u64) -> bool {\n\
-    \x20   // constant time, please\n\
+    \x20   // constant time\n\
     \x20   digest(token).ct_eq(&self.hash) && now < 3600\n\
     }\n\
     ```\n";
 
-const WRAP_UP: &str = "## All three are back\n\n\
+const WRAP_UP: &str = "## Both are back\n\n\
     1. The login form works, with **14 tests** green\n\
     2. The hero image is in `assets/hero.png`\n\
-    3. One finding left: the reset token never expires\n\n\
-    Want me to send *tukang* after that last one?\n";
+    3. Session tokens are compared in constant time\n\n\
+    Shall I open the login page on the new form?\n";
 
+/// Every model of the demo: provider, id, full name, about.
+const MODELS: [(ProviderId, &str, &str, &str); 9] = [
+    (
+        ProviderId::Claude,
+        "claude-opus-5-6",
+        "Claude Opus 5.6",
+        "Deep work",
+    ),
+    (
+        ProviderId::Claude,
+        "claude-sonnet-5-6",
+        "Claude Sonnet 5.6",
+        "Everyday work",
+    ),
+    (
+        ProviderId::Claude,
+        "claude-haiku-5",
+        "Claude Haiku 5",
+        "Quick answers",
+    ),
+    (
+        ProviderId::Antigravity,
+        "gemini-4-neon",
+        "Gemini 4 Neon",
+        "Fast, large context",
+    ),
+    (
+        ProviderId::Antigravity,
+        "gemini-4-pro",
+        "Gemini 4 Pro",
+        "Careful reasoning",
+    ),
+    (
+        ProviderId::Kiro,
+        "auto",
+        "Kiro Auto",
+        "Picks a model per task",
+    ),
+    (
+        ProviderId::Kiro,
+        "claude-sonnet-5-6",
+        "Claude Sonnet 5.6",
+        "",
+    ),
+    (
+        ProviderId::Codex,
+        "gpt-6.2-sol",
+        "GPT-6.2-Sol",
+        "Code and images",
+    ),
+    (
+        ProviderId::Codex,
+        "gpt-6.2-mini",
+        "GPT-6.2-Mini",
+        "Small jobs",
+    ),
+];
+
+fn models(of: ProviderId) -> Vec<ModelInfo> {
+    let info = |&(provider, id, name, about): &(ProviderId, &str, &str, &str)| ModelInfo {
+        provider,
+        id: id.into(),
+        name: name.into(),
+        about: about.into(),
+        efforts: Vec::new(),
+    };
+    let all = MODELS.iter().map(info);
+    all.filter(|model| model.provider == of).collect()
+}
+
+/// `tui_demo` starts on Claude Opus 5.6, `tui_demo first` like the very first start.
 fn main() -> anyhow::Result<()> {
-    let config = Config::default();
+    let first = std::env::args().nth(1).is_some_and(|arg| arg == "first");
     let boot = Boot {
-        project: "warung-kopi".into(),
-        crew: config.roster(),
+        project: "shop".into(),
+        branch: Some("master".into()),
+        model: models(ProviderId::Claude)
+            .into_iter()
+            .next()
+            .filter(|_| !first),
         skills: ["review-pr", "deploy", "design-tokens", "changelog"]
             .map(String::from)
             .to_vec(),
-        notices: vec!["This is a demo. No agent is running.".into()],
+        notices: Vec::new(),
     };
     let (events_tx, events_rx) = channel();
     let (actions_tx, actions_rx) = channel();
-    let player = thread::spawn(move || {
-        Player {
-            out: events_tx,
-            actions: actions_rx,
-        }
-        .serve()
-    });
+    let signed_in = Arc::new(AtomicBool::new(false));
+    let player = Player {
+        out: events_tx,
+        actions: actions_rx,
+        kiro: Arc::clone(&signed_in),
+    };
+    let player = thread::spawn(move || player.serve());
     let result = run(boot, &events_rx, &actions_tx);
     drop((events_rx, actions_tx));
     let _ = player.join();
@@ -69,6 +147,8 @@ type Step = Result<(), Stop>;
 struct Player {
     out: Sender<EngineEvent>,
     actions: Receiver<UiAction>,
+    /// Whether somebody signed in to Kiro.
+    kiro: Arc<AtomicBool>,
 }
 
 impl Player {
@@ -96,6 +176,18 @@ impl Player {
         match action {
             UiAction::Quit => Err(Stop::Gone),
             UiAction::Cancel => Err(Stop::Cancelled),
+            UiAction::ListModels => self.list(),
+            UiAction::SetModel(text) => {
+                let wanted = text.rsplit(':').next().unwrap_or(&text).to_lowercase();
+                let mut all = ProviderId::ALL.into_iter().flat_map(models);
+                let fits = |m: &ModelInfo| m.id == wanted || m.name.to_lowercase() == wanted;
+                match all.find(fits) {
+                    Some(model) => self.send(EngineEvent::ModelChanged { model }),
+                    None => self.send(EngineEvent::Notice {
+                        text: format!("No model fits \"{text}\". /model shows what there is."),
+                    }),
+                }
+            }
             UiAction::Show(what) if what == "diff" => self.send(EngineEvent::Notice {
                 text: "--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -12 +12 @@\n-token == saved\n+ct_eq(token, saved)\n".into(),
             }),
@@ -103,6 +195,32 @@ impl Player {
                 text: format!("demo: {other:?}"),
             }),
         }
+    }
+
+    /// Kiro is signed out until somebody signs in, and Codex takes its time.
+    fn list(&self) -> Step {
+        for provider in ProviderId::ALL {
+            let signed_out = provider == ProviderId::Kiro && !self.kiro.load(Ordering::SeqCst);
+            let answer = EngineEvent::Models {
+                provider,
+                models: if signed_out {
+                    Vec::new()
+                } else {
+                    models(provider)
+                },
+                problem: signed_out.then(|| "Not signed in".into()),
+            };
+            if provider == ProviderId::Codex {
+                let out = self.out.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_secs(8));
+                    let _ = out.send(answer);
+                });
+            } else {
+                self.send(answer)?;
+            }
+        }
+        Ok(())
     }
 
     fn wait(&self, ms: u64) -> Step {
@@ -168,18 +286,26 @@ impl Player {
         self.wait(300)
     }
 
-    fn usage(&self, lane: LaneId, input: u64, output: u64, cost: Option<f64>) -> Step {
+    /// What a provider reports after a step.
+    fn step(&self, lane: LaneId, tokens: (u64, u64), used: u64, window: u64, speed: f64) -> Step {
         let usage = Usage {
-            input_tokens: input,
-            output_tokens: output,
-            cached_tokens: 0,
-            cost_usd: cost,
+            input_tokens: tokens.0,
+            output_tokens: tokens.1,
+            ..Usage::default()
         };
-        self.agent(lane, AgentEvent::Usage { usage })
+        let window = Some(window);
+        self.agent(lane, AgentEvent::Usage { usage })?;
+        self.agent(lane, AgentEvent::Context { used, window })?;
+        self.agent(
+            lane,
+            AgentEvent::Speed {
+                tokens_per_second: speed,
+            },
+        )
     }
 
     fn stopped(&self) -> Step {
-        for lane in 1..=3 {
+        for lane in 1..=2 {
             self.send(EngineEvent::LaneClosed {
                 lane,
                 status: LaneStatus::Cancelled,
@@ -205,70 +331,44 @@ impl Player {
         self.start(MAIN, "m2", "Grep", "fn verify")?;
         self.end(MAIN, "m2", true)?;
         self.say(MAIN, PLAN)?;
-        self.usage(MAIN, 18_240, 1_120, Some(0.14))?;
+        self.step(MAIN, (13_700, 2_100), 84_000, 200_000, 62.0)?;
 
+        let form = "Build the login form with tests";
         self.open(
             1,
-            "tukang",
+            "Gemini 4 Neon",
             ProviderId::Antigravity,
-            "neon",
-            "Build the login form with tests",
+            "gemini-4-neon",
+            form,
         )?;
-        self.open(
+        let hero = "Hero image: a shop window at night";
+        self.open(2, "GPT-6.2-Sol", ProviderId::Codex, "gpt-6.2-sol", hero)?;
+        self.start(1, "g1", "Read", "src/routes/mod.rs")?;
+        self.end(1, "g1", true)?;
+        self.start(
             2,
-            "seniman",
-            ProviderId::Codex,
-            "gpt-image",
-            "Hero image: warung at night, neon, rain",
+            "s1",
+            "Image generation",
+            "1024x1024, a shop window at night",
         )?;
-        self.open(
-            3,
-            "pengawas",
-            ProviderId::Kiro,
-            "auto",
-            "Review src/auth for security holes",
-        )?;
-        self.start(1, "t1", "Read", "src/routes/mod.rs")?;
-        self.start(3, "p1", "Grep", "token ==")?;
-        self.end(1, "t1", true)?;
-        self.start(2, "s1", "Image generation", "1024x1024, rain on neon signs")?;
-        self.start(1, "t2", "Edit", "src/routes/login.rs")?;
-        self.end(3, "p1", true)?;
-        self.say(3, "`reset_token` has no expiry, and `verify` leaks timing.")?;
-        self.end(1, "t2", true)?;
-        self.usage(1, 42_800, 6_310, None)?;
+        self.start(1, "g2", "Edit", "src/routes/login.rs")?;
+        self.start(MAIN, "m3", "Edit", "src/auth/session.rs")?;
+        self.end(MAIN, "m3", true)?;
+        self.step(1, (42_800, 6_310), 51_200, 1_000_000, 148.0)?;
+        self.wait(3_500)?;
+        self.end(1, "g2", true)?;
+        self.start(1, "g3", "Run command", "cargo test --package web login")?;
         self.end(2, "s1", true)?;
-        self.agent(
-            2,
-            AgentEvent::Image {
-                path: ".kd/assets/hero.png".into(),
-            },
-        )?;
-        self.usage(2, 2_100, 900, Some(0.08))?;
-        self.close(
-            2,
-            LaneStatus::Done,
-            "Saved `.kd/assets/hero.png`, 1024x1024, no text in the picture.",
-        )?;
-        self.agent(
-            MAIN,
-            AgentEvent::Image {
-                path: ".kd/assets/hero.png".into(),
-            },
-        )?;
+        let path = ".kd/assets/hero.png".into();
+        self.agent(2, AgentEvent::Image { path })?;
+        let saved = "Saved `.kd/assets/hero.png`, 1024x1024, no text in the picture.";
+        self.close(2, LaneStatus::Done, saved)?;
         self.wait(2_500)?;
-
-        self.start(1, "t3", "Run command", "cargo test --package web login")?;
-        self.end(1, "t3", true)?;
-        self.wait(800)?;
-        self.close(3, LaneStatus::Done, "1. `reset_token` never expires, `src/auth/reset.rs:41`\n2. `verify` compares in variable time")?;
-        self.close(
-            1,
-            LaneStatus::Done,
-            "Login form in `src/routes/login.rs`. **14 tests pass**.",
-        )?;
+        self.end(1, "g3", true)?;
+        let built = "Login form in `src/routes/login.rs`. **14 tests pass**.";
+        self.close(1, LaneStatus::Done, built)?;
         self.say(MAIN, WRAP_UP)?;
-        self.usage(MAIN, 21_400, 640, Some(0.11))?;
+        self.step(MAIN, (21_400, 640), 92_300, 200_000, 58.0)?;
         self.send(EngineEvent::TurnFinished { error: None })
     }
 }

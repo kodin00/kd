@@ -3,9 +3,9 @@
 //! [`state::App`] is a plain value: events and keys go in, [`UiAction`]s come out, and
 //! [`render::render`] draws it. [`drive`] is the loop between those and a terminal.
 
+mod agents;
 mod command;
 mod composer;
-mod crew;
 mod markdown;
 mod render;
 mod state;
@@ -26,16 +26,18 @@ use std::{
 use anyhow::Result;
 use ratatui::{Terminal, backend::Backend, crossterm::event::Event};
 
-use crate::event::{EngineEvent, UiAction};
+use crate::event::{EngineEvent, ModelInfo, UiAction};
 
 use state::App;
 
 /// What the interface needs to draw its first frame.
 #[derive(Debug, Clone)]
 pub struct Boot {
+    /// The name of the project's folder.
     pub project: String,
-    /// `(role, spec)`, orchestrator first.
-    pub crew: Vec<(String, String)>,
+    pub branch: Option<String>,
+    /// The model to talk to. `None` until the user picked one.
+    pub model: Option<ModelInfo>,
     /// Skill names, for `/` completion.
     pub skills: Vec<String>,
     /// Warnings to show on the first screen.
@@ -204,7 +206,7 @@ mod tests {
                         .send(EngineEvent::Lane {
                             lane: 0,
                             agent: crate::event::AgentEvent::Text {
-                                text: "halo bos".into(),
+                                text: "hello there".into(),
                             },
                         })
                         .unwrap();
@@ -212,7 +214,7 @@ mod tests {
             },
         );
         result.unwrap();
-        assert!(view.contains("halo bos"), "{view}");
+        assert!(view.contains("hello there"), "{view}");
         let sent: Vec<_> = actions_rx.try_iter().collect();
         assert_eq!(sent, [UiAction::Prompt("hi".into()), UiAction::Quit]);
     }

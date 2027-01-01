@@ -11,7 +11,7 @@ use ratatui::{
 
 use crate::{
     config::ProviderId,
-    event::{AgentEvent, EngineEvent, LaneId, LaneStatus, UiAction},
+    event::{AgentEvent, EngineEvent, LaneId, LaneStatus, ModelInfo, UiAction},
 };
 
 use super::{Boot, render::render, state::App, theme::Depth};
@@ -24,14 +24,25 @@ pub fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
+pub fn model(provider: ProviderId, id: &str, name: &str) -> ModelInfo {
+    ModelInfo {
+        provider,
+        id: id.into(),
+        name: name.into(),
+        about: String::new(),
+        efforts: Vec::new(),
+    }
+}
+
 pub fn boot() -> Boot {
     Boot {
-        project: "warung".into(),
-        crew: vec![
-            ("mandor".into(), "claude:opus".into()),
-            ("pengawas".into(), "kiro".into()),
-            ("tukang".into(), "antigravity:neon".into()),
-        ],
+        project: "shop".into(),
+        branch: Some("master".into()),
+        model: Some(model(
+            ProviderId::Claude,
+            "claude-opus-5-6",
+            "Claude Opus 5.6",
+        )),
         skills: vec!["deploy".into()],
         notices: vec!["boot warning".into()],
     }
@@ -70,11 +81,11 @@ pub fn agent(app: &mut App, lane: LaneId, agent: AgentEvent, now: Instant) {
     app.on_event(EngineEvent::Lane { lane, agent }, now);
 }
 
-pub fn open(app: &mut App, lane: LaneId, role: &str, now: Instant) {
+pub fn open(app: &mut App, lane: LaneId, name: &str, now: Instant) {
     app.on_event(
         EngineEvent::LaneOpened {
             lane,
-            name: role.into(),
+            name: name.into(),
             provider: ProviderId::Antigravity,
             model: Some("m1".into()),
             title: "the job".into(),

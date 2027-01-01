@@ -12,10 +12,7 @@ use ratatui::{
     text::Line,
 };
 
-use crate::{
-    config::{LEAD, ProviderId},
-    event::{AgentEvent, EngineEvent, LaneId, LaneStatus, MAIN, UiAction, Usage},
-};
+use crate::event::{AgentEvent, EngineEvent, LaneId, LaneStatus, MAIN, ModelInfo, UiAction, Usage};
 
 use super::{
     Boot,
@@ -51,13 +48,12 @@ pub enum Item {
     Error(String),
     /// A worker was sent off.
     Sent {
-        role: String,
-        seat: String,
+        name: String,
         title: String,
     },
     /// A worker came back.
     Back {
-        role: String,
+        name: String,
         status: LaneStatus,
         took: Duration,
         summary: String,
@@ -91,7 +87,7 @@ impl Entry {
 /// What a lane is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// Seated, nothing to do yet.
+    /// Nothing to do yet.
     Idle,
     Working,
     Closed(LaneStatus),
@@ -108,9 +104,10 @@ pub enum Scroll {
 #[derive(Debug)]
 pub struct Lane {
     pub id: LaneId,
-    pub role: String,
-    pub provider: ProviderId,
-    pub model: Option<String>,
+    /// The full name of its model. Empty until the user picked one.
+    pub name: String,
+    /// What it was asked to do.
+    pub title: String,
     pub status: Status,
     pub since: Instant,
     pub took: Option<Duration>,
@@ -120,42 +117,17 @@ pub struct Lane {
 }
 
 impl Lane {
-    fn mandor(crew: &[(String, String)], now: Instant) -> Self {
-        let mut lane = Self::new(MAIN, LEAD.into(), ProviderId::Claude, now);
-        lane.reseat(crew);
-        lane
-    }
-
-    fn new(id: LaneId, role: String, provider: ProviderId, now: Instant) -> Self {
+    fn new(id: LaneId, name: String, now: Instant) -> Self {
         Self {
             id,
-            role,
-            provider,
-            model: None,
+            name,
+            title: String::new(),
             status: Status::Idle,
             since: now,
             took: None,
             usage: Usage::default(),
             entries: Vec::new(),
             scroll: Scroll::Follow,
-        }
-    }
-
-    fn reseat(&mut self, crew: &[(String, String)]) {
-        if let Some((_, spec)) = crew.iter().find(|(role, _)| role == LEAD)
-            && let Some((provider, model)) = parse_spec(spec)
-        {
-            self.provider = provider;
-            self.model = model;
-        }
-    }
-
-    /// Who sits here, as `provider:model`.
-    #[must_use]
-    pub fn seat(&self) -> String {
-        match &self.model {
-            Some(model) => format!("{}:{model}", self.provider),
-            None => self.provider.to_string(),
         }
     }
 
@@ -189,7 +161,7 @@ impl Lane {
     fn agent(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::Session { .. } | AgentEvent::Context { .. } | AgentEvent::Speed { .. } => {}
-            AgentEvent::Model { name } => self.model = Some(one_line(&name)),
+            AgentEvent::Model { name } => self.name = one_line(&name),
             AgentEvent::Usage { usage } => self.usage.add(usage),
             AgentEvent::Text { text } => match self.entries.last_mut() {
                 Some(Entry {
@@ -245,17 +217,6 @@ impl Lane {
     }
 }
 
-/// Splits `provider[:model][/effort]`.
-#[must_use]
-pub fn parse_spec(spec: &str) -> Option<(ProviderId, Option<String>)> {
-    let rest = spec.split('/').next().unwrap_or(spec);
-    let (provider, model) = match rest.split_once(':') {
-        Some((provider, model)) => (provider, Some(one_line(model))),
-        None => (rest, None),
-    };
-    Some((provider.parse().ok()?, model))
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct Turn {
     pub since: Instant,
@@ -274,9 +235,11 @@ pub struct View {
 pub struct App {
     pub depth: Depth,
     pub project: String,
-    pub crew: Vec<(String, String)>,
+    pub branch: Option<String>,
+    /// The model the user talks to, once there is one.
+    pub model: Option<ModelInfo>,
     pub skills: Vec<String>,
-    /// The mandor is always first.
+    /// The one the user talks to is always first.
     pub lanes: Vec<Lane>,
     pub focus: LaneId,
     pub composer: Composer,
@@ -292,23 +255,23 @@ pub struct App {
     quit_armed: Option<Instant>,
     started: Instant,
     boot_notices: usize,
-    /// Usage of workers that left the board.
-    retired: Usage,
 }
 
 impl App {
     #[must_use]
     pub fn new(boot: Boot, depth: Depth, now: Instant) -> Self {
-        let mut mandor = Lane::mandor(&boot.crew, now);
+        let name = boot.model.as_ref().map(|model| one_line(&model.name));
+        let mut main = Lane::new(MAIN, name.unwrap_or_default(), now);
         for notice in &boot.notices {
-            mandor.push(Item::Notice(notice.clone()));
+            main.push(Item::Notice(notice.clone()));
         }
         Self {
             depth,
             project: one_line(&boot.project),
-            crew: boot.crew,
+            branch: boot.branch.as_deref().map(one_line),
+            model: boot.model,
             skills: boot.skills.iter().map(|name| one_line(name)).collect(),
-            lanes: vec![mandor],
+            lanes: vec![main],
             focus: MAIN,
             composer: Composer::default(),
             picked: 0,
@@ -322,7 +285,6 @@ impl App {
             quit_armed: None,
             started: now,
             boot_notices: boot.notices.len(),
-            retired: Usage::default(),
         }
     }
 
@@ -335,7 +297,7 @@ impl App {
     /// Nothing has happened yet, so the welcome screen is still up.
     #[must_use]
     pub fn is_fresh(&self) -> bool {
-        self.turn.is_none() && self.mandor().entries.len() == self.boot_notices
+        self.turn.is_none() && self.main().entries.len() == self.boot_notices
     }
 
     /// How long until the next frame is due, or `None` when nothing moves.
@@ -350,11 +312,11 @@ impl App {
     }
 
     #[must_use]
-    pub fn mandor(&self) -> &Lane {
+    pub fn main(&self) -> &Lane {
         &self.lanes[0]
     }
 
-    fn mandor_mut(&mut self) -> &mut Lane {
+    fn main_mut(&mut self) -> &mut Lane {
         &mut self.lanes[0]
     }
 
@@ -366,10 +328,10 @@ impl App {
     /// The lane in the left pane.
     #[must_use]
     pub fn focused(&self) -> &Lane {
-        self.lane(self.focus).unwrap_or(self.mandor())
+        self.lane(self.focus).unwrap_or(self.main())
     }
 
-    /// Lanes in board order: the mandor, whoever works, then the latest to finish.
+    /// Lanes in the order of the list: the main one, whoever works, then the latest to finish.
     #[must_use]
     pub fn board(&self) -> Vec<&Lane> {
         let mut rest: Vec<_> = self.lanes.iter().skip(1).collect();
@@ -377,17 +339,7 @@ impl App {
             Status::Closed(_) => (1, u32::MAX - lane.id),
             _ => (0, lane.id),
         });
-        std::iter::once(self.mandor()).chain(rest).collect()
-    }
-
-    /// Tokens and cost over every lane of this session.
-    #[must_use]
-    pub fn usage(&self) -> Usage {
-        let mut total = self.retired;
-        for lane in &self.lanes {
-            total.add(lane.usage);
-        }
-        total
+        std::iter::once(self.main()).chain(rest).collect()
     }
 
     #[must_use]
@@ -402,7 +354,7 @@ impl App {
         if self.popup_closed {
             return Vec::new();
         }
-        command::complete(self.composer.text(), &self.skills, &self.crew)
+        command::complete(self.composer.text(), &self.skills)
     }
 
     /// Tells the app a frame is on screen.
@@ -421,14 +373,14 @@ impl App {
                 }
             }
             EngineEvent::TurnFinished { error } => return self.finish(error, now),
-            EngineEvent::ModelChanged { .. } | EngineEvent::Models { .. } => {}
+            EngineEvent::ModelChanged { model } => {
+                self.main_mut().name = one_line(&model.name);
+                self.model = Some(model);
+            }
+            EngineEvent::Models { .. } => {}
             EngineEvent::LaneOpened {
-                lane,
-                name: role,
-                provider,
-                model,
-                title,
-            } => self.open(lane, &role, provider, model.as_deref(), &title, now),
+                lane, name, title, ..
+            } => self.open(lane, &name, &title, now),
             EngineEvent::Lane { lane, agent } => {
                 if let Some(lane) = self.lanes.iter_mut().find(|l| l.id == lane) {
                     lane.agent(agent);
@@ -440,12 +392,10 @@ impl App {
                 summary,
             } => self.close(lane, status, summary, now),
             // Agents never ask. A dropped question is a no.
-            EngineEvent::Permission { .. } | EngineEvent::ModeChanged { .. } => {}
-            EngineEvent::CrewChanged { crew } => {
-                self.mandor_mut().reseat(&crew);
-                self.crew = crew;
-            }
-            EngineEvent::Notice { text } => self.mandor_mut().push(Item::Notice(text)),
+            EngineEvent::Permission { .. }
+            | EngineEvent::ModeChanged { .. }
+            | EngineEvent::CrewChanged { .. } => {}
+            EngineEvent::Notice { text } => self.main_mut().push(Item::Notice(text)),
         }
         Vec::new()
     }
@@ -455,7 +405,7 @@ impl App {
             since: now,
             cancelling: false,
         });
-        self.mandor_mut().start(now);
+        self.main_mut().start(now);
     }
 
     fn finish(&mut self, error: Option<String>, now: Instant) -> Vec<UiAction> {
@@ -467,7 +417,7 @@ impl App {
             (Some(_), false) => LaneStatus::Failed,
             (None, false) => LaneStatus::Done,
         };
-        let lane = self.mandor_mut();
+        let lane = self.main_mut();
         lane.stop(Status::Closed(status), now);
         if cancelled {
             lane.push(Item::Notice("Stopped.".into()));
@@ -495,31 +445,22 @@ impl App {
         Vec::new()
     }
 
-    fn open(
-        &mut self,
-        id: LaneId,
-        role: &str,
-        provider: ProviderId,
-        model: Option<&str>,
-        title: &str,
-        now: Instant,
-    ) {
-        let (role, title, model) = (one_line(role), one_line(title), model.map(one_line));
+    fn open(&mut self, id: LaneId, name: &str, title: &str, now: Instant) {
+        let (name, title) = (one_line(name), one_line(title));
         let at = match self.lanes.iter().position(|lane| lane.id == id) {
             Some(at) => at,
             None => {
-                self.lanes.push(Lane::new(id, role, provider, now));
+                self.lanes.push(Lane::new(id, String::new(), now));
                 self.lanes.len() - 1
             }
         };
         let lane = &mut self.lanes[at];
-        lane.provider = provider;
-        lane.model = model.or(lane.model.take());
+        lane.name.clone_from(&name);
+        lane.title.clone_from(&title);
         lane.start(now);
         if id != MAIN {
             lane.push(Item::User(title.clone()));
-            let (role, seat) = (lane.role.clone(), lane.seat());
-            self.mandor_mut().push(Item::Sent { role, seat, title });
+            self.main_mut().push(Item::Sent { name, title });
         }
     }
 
@@ -532,12 +473,12 @@ impl App {
             return;
         }
         let item = Item::Back {
-            role: lane.role.clone(),
+            name: lane.name.clone(),
             status,
             took: lane.elapsed(now),
             summary,
         };
-        self.mandor_mut().push(item);
+        self.main_mut().push(item);
         self.retire();
     }
 
@@ -551,7 +492,7 @@ impl App {
                 .iter()
                 .position(|lane| closed(lane) && lane.id != self.focus)
         {
-            self.retired.add(self.lanes.remove(at).usage);
+            self.lanes.remove(at);
         }
     }
 
@@ -726,7 +667,7 @@ impl App {
             match command::parse(&text, &self.skills) {
                 Ok(Command::Act(UiAction::Undo | UiAction::NewSession)) if self.turn.is_some() => {
                     self.flash =
-                        Some("The crew is still working. Press Esc to stop it first.".into());
+                        Some("An agent is still working. Press Esc to stop it first.".into());
                     return Vec::new();
                 }
                 Ok(command) => command,
@@ -744,7 +685,7 @@ impl App {
         self.focus = MAIN;
         self.follow();
         match action {
-            Command::Help => self.mandor_mut().push(Item::Notice(command::help())),
+            Command::Help => self.main_mut().push(Item::Notice(command::help())),
             Command::Act(UiAction::Prompt(text)) if self.turn.is_some() => {
                 self.queue.push_back(text);
             }
@@ -763,13 +704,13 @@ impl App {
 
     fn send(&mut self, text: String, now: Instant) -> UiAction {
         self.begin(now);
-        self.mandor_mut().push(Item::User(text.clone()));
+        self.main_mut().push(Item::User(text.clone()));
         UiAction::Prompt(text)
     }
 
     fn reset(&mut self, now: Instant) {
-        self.lanes = vec![Lane::mandor(&self.crew, now)];
-        self.retired = Usage::default();
+        let name = self.main().name.clone();
+        self.lanes = vec![Lane::new(MAIN, name, now)];
         self.boot_notices = 0;
     }
 
@@ -829,16 +770,16 @@ mod tests {
     fn a_prompt_starts_a_turn() {
         let (mut app, now) = app();
         assert!(app.is_fresh());
-        assert_eq!(send(&mut app, "  gas pol  ", now), prompt("  gas pol"));
+        assert_eq!(send(&mut app, "  fix it  ", now), prompt("  fix it"));
         assert!(app.composer.is_empty() && !app.is_fresh());
-        assert_eq!(app.mandor().status, Status::Working);
+        assert_eq!(app.main().status, Status::Working);
         app.on_event(EngineEvent::TurnStarted, now + secs(1));
         assert_eq!(app.turn.unwrap().since, now);
         assert!(app.on_event(finish(None), now + secs(3)).is_empty());
         assert!(app.turn.is_none());
-        let entries = &app.mandor().entries;
+        let entries = &app.main().entries;
         assert_eq!(entries.last().unwrap().item, Item::TurnEnd(secs(3)));
-        assert_eq!(app.mandor().elapsed(now + secs(99)), secs(3));
+        assert_eq!(app.main().elapsed(now + secs(99)), secs(3));
         assert!(send(&mut app, "   ", now).is_empty());
     }
 
@@ -880,7 +821,7 @@ mod tests {
             assert!(app.on_event(finish(error), now).is_empty());
             assert_eq!(app.composer.text(), "two\ndraft");
             assert!(app.queue.is_empty());
-            let last = &app.mandor().entries.last().unwrap().item;
+            let last = &app.main().entries.last().unwrap().item;
             match error {
                 None => assert_eq!(*last, Item::Notice("Stopped.".into())),
                 Some(text) => assert_eq!(*last, Item::Error(text.into())),
@@ -910,7 +851,7 @@ mod tests {
         let (mut app, now) = app();
         assert!(send(&mut app, "/help", now).is_empty());
         assert!(
-            matches!(&app.mandor().entries.last().unwrap().item, Item::Notice(t) if t.contains("/undo"))
+            matches!(&app.main().entries.last().unwrap().item, Item::Notice(t) if t.contains("/undo"))
         );
         assert_eq!(send(&mut app, "/mcp", now), [UiAction::Show("mcp".into())]);
         assert!(send(&mut app, "/wat", now).is_empty());
@@ -931,7 +872,7 @@ mod tests {
     fn a_new_session_forgets_everything() {
         let (mut app, now) = app();
         send(&mut app, "go", now);
-        open(&mut app, 1, "tukang", now);
+        open(&mut app, 1, "Gemini 4 Neon", now);
         agent(
             &mut app,
             1,
@@ -944,10 +885,9 @@ mod tests {
             now,
         );
         app.on_event(finish(None), now);
-        assert_eq!(app.usage().input_tokens, 5);
         assert_eq!(send(&mut app, "/new", now), [UiAction::NewSession]);
         assert!(app.is_fresh());
-        assert_eq!((app.lanes.len(), app.usage().input_tokens), (1, 0));
+        assert_eq!((app.lanes.len(), app.main().usage), (1, Usage::default()));
         // Stragglers of the old session are ignored.
         agent(&mut app, 1, AgentEvent::Text { text: "x".into() }, now);
         close(&mut app, 1, LaneStatus::Done, now);
@@ -955,32 +895,32 @@ mod tests {
     }
 
     #[test]
-    fn lanes_report_into_the_mandor_transcript() {
+    fn workers_report_into_the_main_transcript() {
         let (mut app, now) = app();
-        open(&mut app, 1, "tukang", now);
-        open(&mut app, 0, "mandor", now);
-        assert_eq!(app.mandor().model.as_deref(), Some("m1"));
+        open(&mut app, 1, "Gemini 4 Neon", now);
+        open(&mut app, 0, "Claude Opus 5", now);
+        assert_eq!(app.main().name, "Claude Opus 5");
         close(&mut app, 1, LaneStatus::Done, now + secs(2));
         close(&mut app, 0, LaneStatus::Done, now + secs(2));
-        let items: Vec<_> = app.mandor().entries.iter().map(|e| &e.item).collect();
-        assert!(matches!(items[1], Item::Sent { role, .. } if role == "tukang"));
+        let items: Vec<_> = app.main().entries.iter().map(|e| &e.item).collect();
+        assert!(matches!(items[1], Item::Sent { name, .. } if name == "Gemini 4 Neon"));
         assert!(matches!(items[2], Item::Back { took, .. } if *took == secs(2)));
         assert_eq!(items.len(), 3);
         // The same worker gets a second job.
-        open(&mut app, 1, "tukang", now + secs(9));
+        open(&mut app, 1, "Gemini 4 Neon", now + secs(9));
         assert_eq!(app.lanes.len(), 2);
         assert_eq!(app.lane(1).unwrap().elapsed(now + secs(10)), secs(1));
         assert!(matches!(
-            app.mandor().entries.last().unwrap().item,
+            app.main().entries.last().unwrap().item,
             Item::Sent { .. }
         ));
     }
 
     #[test]
-    fn old_workers_retire_but_their_tokens_stay() {
+    fn old_workers_retire() {
         let (mut app, now) = app();
         for id in 1..=20 {
-            open(&mut app, id, "tukang", now);
+            open(&mut app, id, "Gemini 4 Neon", now);
             agent(
                 &mut app,
                 id,
@@ -999,16 +939,15 @@ mod tests {
         }
         assert_eq!(app.lanes.len(), MAX_CLOSED + 1);
         assert!(app.lane(1).is_some() && app.lane(2).is_none());
-        assert_eq!(app.usage().output_tokens, 20);
     }
 
     #[test]
-    fn tab_walks_the_crew_and_esc_returns() {
+    fn tab_walks_the_agents_and_esc_returns() {
         let (mut app, now) = app();
         press(&mut app, KeyCode::Tab, now);
         assert_eq!(app.focus, MAIN);
         for id in 1..=3 {
-            open(&mut app, id, "tukang", now);
+            open(&mut app, id, "Gemini 4 Neon", now);
         }
         close(&mut app, 1, LaneStatus::Done, now);
         let order: Vec<_> = app.board().iter().map(|lane| lane.id).collect();
@@ -1035,26 +974,26 @@ mod tests {
             max_top: 50,
         });
         press(&mut app, KeyCode::PageUp, now);
-        assert_eq!(app.mandor().scroll, Scroll::At(42));
+        assert_eq!(app.main().scroll, Scroll::At(42));
         wheel(&mut app, MouseEventKind::ScrollUp, now);
-        assert_eq!(app.mandor().scroll, Scroll::At(39));
+        assert_eq!(app.main().scroll, Scroll::At(39));
         agent(&mut app, 0, AgentEvent::Text { text: "x".into() }, now);
-        assert_eq!(app.mandor().scroll, Scroll::At(39));
+        assert_eq!(app.main().scroll, Scroll::At(39));
         press(&mut app, KeyCode::End, now);
-        assert_eq!(app.mandor().scroll, Scroll::Follow);
+        assert_eq!(app.main().scroll, Scroll::Follow);
         for _ in 0..9 {
             press(&mut app, KeyCode::PageUp, now);
         }
-        assert_eq!(app.mandor().scroll, Scroll::At(0));
+        assert_eq!(app.main().scroll, Scroll::At(0));
         app.composer.set("ab");
         press(&mut app, KeyCode::Left, now);
         press(&mut app, KeyCode::End, now);
-        assert_eq!(app.mandor().scroll, Scroll::At(0));
+        assert_eq!(app.main().scroll, Scroll::At(0));
         key(&mut app, KeyCode::End, KeyModifiers::CONTROL, now);
-        assert_eq!(app.mandor().scroll, Scroll::Follow);
+        assert_eq!(app.main().scroll, Scroll::Follow);
         press(&mut app, KeyCode::PageUp, now);
         press(&mut app, KeyCode::PageDown, now);
-        assert_eq!(app.mandor().scroll, Scroll::Follow);
+        assert_eq!(app.main().scroll, Scroll::Follow);
     }
 
     #[test]
@@ -1066,7 +1005,7 @@ mod tests {
         press(&mut app, KeyCode::Down, now);
         assert_eq!(app.picked, 1);
         press(&mut app, KeyCode::Tab, now);
-        assert_eq!(app.composer.text(), "/crew");
+        assert_eq!(app.composer.text(), "/skills");
         assert!(app.popup().is_empty());
         app.composer.take();
         // A command that takes nothing runs on the first Enter.
@@ -1168,7 +1107,7 @@ mod tests {
                 native_id: "s".into(),
             },
             AgentEvent::Model {
-                name: "opus 5".into(),
+                name: "Claude Opus 5".into(),
             },
             AgentEvent::Thought { text: "h".into() },
             AgentEvent::Thought { text: "m".into() },
@@ -1191,13 +1130,7 @@ mod tests {
             agent(&mut app, 0, event, now);
         }
         app.on_event(finish(Some("boom")), now);
-        let items: Vec<_> = app
-            .mandor()
-            .entries
-            .iter()
-            .skip(1)
-            .map(|e| &e.item)
-            .collect();
+        let items: Vec<_> = app.main().entries.iter().skip(1).map(|e| &e.item).collect();
         let tool = |id: &str, detail: &str, ok| Item::Tool {
             id: id.into(),
             name: "Edit".into(),
@@ -1216,21 +1149,7 @@ mod tests {
                 &Item::Error("boom".into()),
             ]
         );
-        assert_eq!(app.mandor().model.as_deref(), Some("opus 5"));
-    }
-
-    #[test]
-    fn the_crew_can_be_reseated() {
-        let (mut app, now) = app();
-        let crew = vec![
-            ("mandor".into(), "kiro:auto/high".into()),
-            ("odd".into(), "llama".into()),
-        ];
-        app.on_event(EngineEvent::CrewChanged { crew }, now);
-        assert_eq!(app.mandor().provider, ProviderId::Kiro);
-        assert_eq!(app.mandor().model.as_deref(), Some("auto"));
-        app.on_event(EngineEvent::CrewChanged { crew: vec![] }, now);
-        assert_eq!(app.mandor().provider, ProviderId::Kiro);
+        assert_eq!(app.main().name, ("Claude Opus 5"));
     }
 
     #[test]

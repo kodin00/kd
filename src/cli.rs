@@ -274,7 +274,8 @@ impl App<'_> {
         notices.extend(catalog::discover(&self.paths).1);
         let boot = tui::Boot {
             project: self.project(),
-            crew: config.roster(),
+            branch: None,
+            model: None,
             skills: skills::discover(&self.paths)
                 .into_iter()
                 .map(|skill| skill.name)

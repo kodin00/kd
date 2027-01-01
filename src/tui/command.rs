@@ -1,6 +1,6 @@
 //! Slash commands: parsing and completion.
 
-use crate::{config::ProviderId, event::UiAction};
+use crate::event::UiAction;
 
 /// What a line in the composer means.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,13 +19,8 @@ const fn spec(name: &'static str, args: &'static str, about: &'static str) -> Sp
     Spec { name, args, about }
 }
 
-const COMMANDS: [Spec; 9] = [
+const COMMANDS: [Spec; 8] = [
     spec("help", "", "Show commands and keys"),
-    spec(
-        "crew",
-        "[role=provider:model/effort]",
-        "Show or change the crew",
-    ),
     spec("skills", "", "List skills from every harness"),
     spec("mcp", "", "List MCP servers from every harness"),
     spec("usage", "", "Show tokens and cost"),
@@ -58,11 +53,6 @@ pub fn parse(text: &str, skills: &[String]) -> Result<Command, String> {
     }
     match name {
         "help" => Ok(Command::Help),
-        "crew" if args.is_empty() => show("crew"),
-        "crew" if args.contains('=') => Ok(Command::Act(UiAction::SetCrew(args.into()))),
-        "crew" => {
-            Err("usage: /crew role=provider:model/effort, e.g. tukang=antigravity:neon".into())
-        }
         "skills" | "mcp" | "usage" | "diff" => show(name),
         "undo" => Ok(Command::Act(UiAction::Undo)),
         "new" => Ok(Command::Act(UiAction::NewSession)),
@@ -86,39 +76,11 @@ pub struct Choice {
 
 /// Completions for what is in the composer, best first.
 #[must_use]
-pub fn complete(text: &str, skills: &[String], crew: &[(String, String)]) -> Vec<Choice> {
+pub fn complete(text: &str, skills: &[String]) -> Vec<Choice> {
     if !is_command(text) || text.contains('\n') {
         return Vec::new();
     }
-    let body = &text[1..];
-    let Some((name, arg)) = body.split_once(' ') else {
-        return names(body, skills);
-    };
-    let pick = |value: &str, about: &str| {
-        (value.starts_with(arg) && value != arg).then(|| Choice {
-            insert: format!("/{name} {value}"),
-            about: about.to_string(),
-            complete: true,
-        })
-    };
-    match name {
-        "crew" => match arg.split_once('=') {
-            None => crew
-                .iter()
-                .filter(|(role, _)| role.starts_with(arg))
-                .map(|(role, spec)| Choice {
-                    insert: format!("/crew {role}="),
-                    about: format!("now {spec}"),
-                    complete: false,
-                })
-                .collect(),
-            Some((role, _)) => ProviderId::ALL
-                .iter()
-                .filter_map(|id| pick(&format!("{role}={id}"), id.label()))
-                .collect(),
-        },
-        _ => Vec::new(),
-    }
+    names(&text[1..], skills)
 }
 
 fn names(prefix: &str, skills: &[String]) -> Vec<Choice> {
@@ -159,14 +121,11 @@ pub fn help() -> String {
 }
 
 const KEYS: [(&str, &str); 10] = [
-    ("Enter", "Send, or queue while the crew works"),
+    ("Enter", "Send, or queue while an agent works"),
     ("Alt+Enter, Ctrl+J", "New line"),
-    (
-        "Tab on an empty prompt, Ctrl+O",
-        "Look at the next crew member",
-    ),
-    ("Esc", "Back to the mandor, then stop the crew"),
-    ("Ctrl+C", "Stop the crew. Twice when idle to quit"),
+    ("Tab on an empty prompt, Ctrl+O", "Look at the next agent"),
+    ("Esc", "Back to the main agent, then stop"),
+    ("Ctrl+C", "Stop. Twice when idle to quit"),
     ("Up, Down", "Move, then prompt history"),
     ("PgUp, PgDn, mouse wheel, End", "Scroll, End follows again"),
     ("Ctrl+T", "Show or hide thinking"),
@@ -195,11 +154,6 @@ mod tests {
     #[test]
     fn every_command_maps_to_its_action() {
         assert_eq!(parse("/help", &[]), Ok(Command::Help));
-        assert_eq!(act("/crew"), UiAction::Show("crew".into()));
-        assert_eq!(
-            act("/crew tukang=kiro"),
-            UiAction::SetCrew("tukang=kiro".into())
-        );
         for what in ["skills", "mcp", "usage", "diff"] {
             assert_eq!(act(&format!("/{what}")), UiAction::Show(what.into()));
         }
@@ -218,8 +172,7 @@ mod tests {
             ("/nope", "unknown command /nope"),
             ("/", "unknown command /"),
             ("/mode yolo", "unknown command /mode"),
-            ("/theme kopi", "unknown command /theme"),
-            ("/crew tukang", "usage"),
+            ("/crew", "unknown command /crew"),
             ("/undo everything", "takes no arguments"),
         ] {
             let error = parse(text, &skills()).unwrap_err();
@@ -235,8 +188,7 @@ mod tests {
     }
 
     fn inserts(text: &str) -> Vec<String> {
-        let crew = [("mandor".to_string(), "claude:opus".to_string())];
-        complete(text, &skills(), &crew)
+        complete(text, &skills())
             .into_iter()
             .map(|choice| choice.insert)
             .collect()
@@ -246,8 +198,6 @@ mod tests {
     fn completion_offers_commands_skills_and_arguments() {
         assert_eq!(inserts("/").len(), COMMANDS.len() + 2);
         assert_eq!(inserts("/de"), ["/deploy "]);
-        assert_eq!(inserts("/crew ma"), ["/crew mandor="]);
-        assert_eq!(inserts("/crew mandor=k"), ["/crew mandor=kiro"]);
         for none in ["hi", "/help x", "/usr/bin", "/de\n"] {
             assert!(inserts(none).is_empty(), "{none}");
         }

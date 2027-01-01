@@ -285,7 +285,7 @@ mod tests {
 
     #[test]
     fn list_items_hang() {
-        assert_eq!(plain("- gas pol aja", 9), ["• gas pol", "  aja"]);
+        assert_eq!(plain("- one two six", 9), ["• one two", "  six"]);
     }
 
     #[test]
@@ -317,20 +317,20 @@ mod tests {
 
     #[test]
     fn code_keeps_its_shape_and_gets_a_gutter() {
-        let text = "```rust\nfn main() {\n    let x = 42; // jawaban\n}\n```\nafter";
+        let text = "```rust\nfn main() {\n    let x = 42; // answer\n}\n```\nafter";
         assert_eq!(
             plain(text, 40),
             [
                 "│ rust",
                 "│ fn main() {",
-                "│     let x = 42; // jawaban",
+                "│     let x = 42; // answer",
                 "│ }",
                 "after"
             ]
         );
         assert_eq!(style_of(text, "fn").fg, Some(PURPLE));
         assert_eq!(style_of(text, "main").fg, Some(FG));
-        assert_eq!(style_of(text, "// jawaban").fg, Some(MUTED));
+        assert_eq!(style_of(text, "// answer").fg, Some(MUTED));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! The crew box: one line per worker, pinned to the top right while there are workers.
+//! The list of agents at work, pinned to the top right while there are any.
 
 use std::time::Instant;
 
@@ -30,7 +30,7 @@ pub fn place(app: &App, body: Rect) -> Option<Rect> {
         return None;
     }
     let rows = workers.min(MAX_ROWS) + usize::from(workers > MAX_ROWS);
-    let size = (body.width / 3).clamp(32, 46);
+    let size = (body.width * 2 / 5).clamp(38, 56);
     let height = (rows as u16 + 2).min(body.height - 1);
     Some(Rect::new(body.right() - size, body.y, size, height))
 }
@@ -40,7 +40,7 @@ pub fn draw(app: &App, area: Rect, buf: &mut Buffer, now: Instant) {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(ink(PURPLE))
-        .title(Span::styled(" crew ", ink(PURPLE)))
+        .title(Span::styled(" agents ", ink(PURPLE)))
         .render(area, buf);
     let clip = Rect::new(area.x + 2, area.y + 1, area.width - 4, area.height - 2);
     let board = app.board();
@@ -50,12 +50,12 @@ pub fn draw(app: &App, area: Rect, buf: &mut Buffer, now: Instant) {
     // The worker being looked at stays on the list.
     let at = workers.iter().position(|lane| lane.id == app.focus);
     let first = (at.unwrap_or(0) + 1).saturating_sub(shown);
-    let names = workers.iter().map(|lane| width(&lane.role)).max();
-    let names = names.unwrap_or(0).min(12);
+    let names = workers.iter().map(|lane| width(&lane.name)).max();
+    let names = names.unwrap_or(0).min(20);
     for (y, lane) in (clip.y..).zip(workers.iter().skip(first).take(shown)) {
         let time = clock(lane.elapsed(now));
         let room = usize::from(clip.width).saturating_sub(names + time.len() + 5);
-        let name = truncate(&lane.role, names);
+        let name = truncate(&lane.name, names);
         let doing = truncate(&doing(lane), room);
         let mut line = Line::from(vec![
             mark(lane),
@@ -95,7 +95,7 @@ pub fn strip(app: &App, area: Rect, buf: &mut Buffer) {
         let line = Line::from(vec![
             mark(lane),
             Span::raw(" "),
-            Span::styled(lane.role.clone(), style),
+            Span::styled(lane.name.clone(), style),
             Span::raw("   "),
         ]);
         let size = line.width() as u16;
@@ -146,7 +146,7 @@ fn doing(lane: &Lane) -> String {
         Some(Item::Text(text)) => last_line(text).replace(['`', '*'], ""),
         Some(Item::Thought(_)) => "thinking".into(),
         Some(Item::Image(path)) => path.clone(),
-        _ => lane.seat(),
+        _ => lane.title.clone(),
     }
 }
 
@@ -174,7 +174,7 @@ mod tests {
         let (mut app, now) = app();
         send(&mut app, "go", now);
         for id in 1..=workers {
-            open(&mut app, id, "tukang", now);
+            open(&mut app, id, "Gemini 4 Neon", now);
         }
         (app, now)
     }
@@ -185,14 +185,14 @@ mod tests {
         let text = screen(&app, 120, 36, now + secs(65));
         let rows: Vec<&str> = text.lines().collect();
         assert!(
-            rows[0].ends_with('╮') && rows[0].contains(" crew "),
+            rows[0].ends_with('╮') && rows[0].contains(" agents "),
             "{text}"
         );
         for row in &rows[1..3] {
-            assert!(row.contains("● tukang  antigravity:m1"), "{text}");
+            assert!(row.contains("● Gemini 4 Neon  the job"), "{text}");
             assert!(row.ends_with("1:05 │"), "{text}");
         }
-        assert!(rows[3].ends_with('╯') && rows[4].trim_end().len() < 80);
+        assert!(rows[3].ends_with('╯') && rows[4].trim_end().len() < 74);
     }
 
     #[test]
@@ -215,18 +215,18 @@ mod tests {
     #[test]
     fn it_is_gone_without_workers() {
         let (app, now) = busy(0);
-        assert!(!screen(&app, 120, 36, now).contains("crew ─"));
+        assert!(!screen(&app, 120, 36, now).contains("agents ─"));
     }
 
     #[test]
-    fn a_big_crew_is_counted_and_keeps_the_worker_on_screen() {
+    fn a_long_list_is_counted_and_keeps_the_worker_on_screen() {
         let (mut app, now) = busy(9);
-        open(&mut app, 10, "seniman", now);
+        open(&mut app, 10, "GPT-6.2-Sol", now);
         let text = screen(&app, 120, 36, now);
-        assert!(text.contains("+4 more, Tab to look") && !text.contains("● seniman"));
+        assert!(text.contains("+4 more, Tab to look") && !text.contains("● GPT-6.2-Sol"));
         app.focus = 10;
         let text = screen(&app, 120, 36, now);
-        assert!(text.contains("● seniman"), "{text}");
+        assert!(text.contains("● GPT-6.2-Sol"), "{text}");
         // Five rows leave room for two workers and the count.
         let rect = place(&app, Rect::new(0, 0, 120, 6)).unwrap();
         assert_eq!(rect.height, 5);
@@ -237,13 +237,16 @@ mod tests {
         let (mut app, now) = busy(2);
         close(&mut app, 2, LaneStatus::Done, now);
         let text = screen(&app, 80, 24, now);
-        assert!(text.starts_with(" ● tukang   ✓ tukang "), "{text}");
-        assert!(!text.contains("crew ─"));
+        assert!(
+            text.starts_with(" ● Gemini 4 Neon   ✓ Gemini 4 Neon "),
+            "{text}"
+        );
+        assert!(!text.contains("agents ─"));
         press(&mut app, KeyCode::Tab, now);
         assert_eq!(frame(&app, 80, 24, now)[(3, 0)].bg, selected().bg.unwrap());
         let (app, now) = busy(9);
         let text = screen(&app, 60, 24, now);
-        assert!(text.lines().next().unwrap().contains("+5 more"), "{text}");
+        assert!(text.lines().next().unwrap().contains("+7 more"), "{text}");
     }
 
     #[test]
@@ -257,11 +260,15 @@ mod tests {
             close(&mut app, id, status, now);
         }
         let text = screen(&app, 120, 40, now);
-        for part in ["✓ tukang  done", "✗ tukang  failed", "■ tukang  stopped"] {
+        for part in [
+            "✓ Gemini 4 Neon  done",
+            "✗ Gemini 4 Neon  failed",
+            "■ Gemini 4 Neon  stopped",
+        ] {
             assert!(text.contains(part), "{part}\n{text}");
         }
         app.lanes[1].status = Status::Idle;
-        assert!(screen(&app, 120, 40, now).contains("○ tukang"));
+        assert!(screen(&app, 120, 40, now).contains("○ Gemini 4 Neon"));
     }
 
     #[test]

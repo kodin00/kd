@@ -1,4 +1,4 @@
-//! Puts a frame together: conversation, crew box, composer and status line.
+//! Puts a frame together: conversation, agents, composer and status line.
 
 use std::time::Instant;
 
@@ -13,9 +13,9 @@ use ratatui::{
 use crate::event::MAIN;
 
 use super::{
-    crew,
+    agents,
     state::{App, Item, Status},
-    text::{Fold, clean, clock, count, put, truncate, width, wrap},
+    text::{Fold, clock, count, one_line, put, truncate, width, wrap},
     theme::{ERR, FG, MUTED, PURPLE, WARN, bold, ink, selected},
     transcript,
 };
@@ -27,11 +27,11 @@ const SPINNER: [&str; 8] = ["⣷", "⣯", "⣟", "⡿", "⢿", "⣻", "⣽", "�
 /// Where everything goes, top to bottom. Empty rectangles mean there is no room.
 #[derive(Debug, Clone, Copy)]
 struct Areas {
-    /// The crew on narrow windows.
+    /// The agents on narrow windows.
     strip: Rect,
     body: Rect,
-    /// The crew on wide ones, in the top right corner of the body.
-    crew: Option<Rect>,
+    /// The agents on wide ones, in the top right corner of the body.
+    agents: Option<Rect>,
     queue: Rect,
     info: Rect,
     composer: Rect,
@@ -56,13 +56,13 @@ fn areas(app: &App, area: Rect, composer_rows: usize, info: bool) -> Areas {
     let mut out = Areas {
         strip: row(0, 0),
         body: row(0, body),
-        crew: crew::place(app, row(0, body)),
+        agents: agents::place(app, row(0, body)),
         queue: row(body + above, queue),
         info: row(body + above + queue, info.min(1)),
         composer: row(body + above + queue + info, composer.min(h)),
         status: row(h - status, status),
     };
-    if out.crew.is_none() && app.lanes.len() > 1 && body >= 4 {
+    if out.agents.is_none() && app.lanes.len() > 1 && body >= 4 {
         out.strip = row(0, 1);
         out.body = row(2, body - 2);
     }
@@ -80,13 +80,13 @@ pub fn render(app: &App, frame: &mut Frame, now: Instant) {
     let buf = frame.buffer_mut();
 
     if at.strip.height > 0 {
-        crew::strip(app, at.strip, buf);
+        agents::strip(app, at.strip, buf);
     }
     if app.is_fresh() {
         welcome(app, at.body, buf);
     } else {
-        // Text stays left of the crew box.
-        let taken = at.crew.map_or(0, |crew| crew.width + 1);
+        // Text stays left of the list of agents.
+        let taken = at.agents.map_or(0, |list| list.width + 1);
         let pane = Rect::new(
             at.body.x + 1.min(at.body.width),
             at.body.y,
@@ -95,8 +95,8 @@ pub fn render(app: &App, frame: &mut Frame, now: Instant) {
         );
         transcript::draw(app, app.focused(), pane, buf);
     }
-    if let Some(rect) = at.crew {
-        crew::draw(app, rect, buf, now);
+    if let Some(rect) = at.agents {
+        agents::draw(app, rect, buf, now);
     }
     for (y, text) in (at.queue.y..at.queue.bottom()).zip(&app.queue) {
         let room = usize::from(at.queue.width).saturating_sub(10);
@@ -118,39 +118,33 @@ pub fn render(app: &App, frame: &mut Frame, now: Instant) {
 
 /// The screen before the first prompt.
 fn welcome(app: &App, area: Rect, buf: &mut Buffer) {
-    let quiet = |text: String| Line::styled(text, ink(MUTED));
+    let quiet = |text: &str| Line::styled(text.to_string(), ink(MUTED));
+    let model = match &app.main().name {
+        name if name.is_empty() => quiet("No model yet"),
+        name => Line::styled(name.clone(), ink(FG)),
+    };
     let mut lines = vec![
         Line::default(),
-        Line::from(vec![
-            Span::styled("kd", bold(PURPLE)),
-            Span::styled("  KerjainDong", bold(FG)),
-        ]),
-        quiet(app.project.clone()),
+        Line::styled("kd", bold(PURPLE)),
+        quiet(&app.project),
+        model,
         Line::default(),
     ];
-    let names = app.crew.iter().map(|(role, _)| width(role)).max();
-    let names = names.unwrap_or(0);
-    lines.extend(app.crew.iter().map(|(role, spec)| {
-        Line::from(vec![
-            Span::styled(format!("{role:<names$}   "), ink(FG)),
-            Span::styled(spec.clone(), ink(MUTED)),
-        ])
-    }));
-    lines.push(Line::default());
     let room = usize::from(area.width.saturating_sub(4)).min(90);
-    for entry in &app.mandor().entries {
+    for entry in &app.main().entries {
         if let Item::Notice(text) = &entry.item {
-            let text = Span::styled(clean(text).replace('\n', " "), ink(WARN));
+            let text = Span::styled(one_line(text), ink(WARN));
             let mark = [Span::styled("! ", ink(WARN))];
             lines.extend(wrap(&[text], room, &mark, &[Span::raw("  ")], Fold::Words));
             lines.push(Line::default());
         }
     }
     lines.push(quiet(
-        "Type a job and press Enter. / lists the commands.".into(),
+        "Type a prompt and press Enter. / lists the commands.",
     ));
+    lines.push(quiet("Agents run with full access and never ask."));
     for (y, line) in (area.y..area.bottom()).zip(&lines) {
-        put(buf, area, area.x + 2, y, line);
+        put(buf, area, area.x + 1, y, line);
     }
 }
 
@@ -165,9 +159,9 @@ fn info_line(app: &App, now: Instant) -> Option<Line<'static>> {
     let lane = app.focused();
     let working = lane.status == Status::Working;
     let (text, hint) = if app.turn.is_some_and(|turn| turn.cancelling) {
-        ("Stopping the crew".to_string(), "")
+        ("Stopping".to_string(), "")
     } else if lane.id != MAIN {
-        (format!("{}  {}", lane.role, lane.seat()), "Esc goes back")
+        (lane.name.clone(), "Esc goes back")
     } else if app.turn.is_some() {
         ("Working".to_string(), "Esc to stop")
     } else {
@@ -250,13 +244,14 @@ fn popup(app: &App, composer: Rect, buf: &mut Buffer) {
     }
 }
 
-/// Seat, usage and key hints. Hints go first when space runs out.
+/// Model, usage and key hints. Hints go first when space runs out.
 fn status(app: &App, area: Rect, buf: &mut Buffer) {
     if area.height == 0 {
         return;
     }
-    let mut facts = vec![app.mandor().seat()];
-    let usage = app.usage();
+    let lane = app.focused();
+    let mut facts = vec![lane.name.clone()];
+    let usage = lane.usage;
     if usage.input_tokens + usage.output_tokens > 0 {
         facts.push(format!(
             "↑{} ↓{}",
@@ -267,11 +262,12 @@ fn status(app: &App, area: Rect, buf: &mut Buffer) {
     if let Some(cost) = usage.cost_usd {
         facts.push(format!("${cost:.2}"));
     }
-    facts.push(truncate(&app.project, 24));
+    let branch = app.branch.as_ref().map(|name| format!(" ⎇ {name}"));
+    facts.push(format!("{}{}", app.project, branch.unwrap_or_default()));
     let line = Line::styled(format!("  {}", facts.join("  ")), ink(MUTED));
     put(buf, area, area.x, area.y, &line);
     let mut x = area.right();
-    for hint in ["/ commands", "Tab crew"] {
+    for hint in ["/ commands", "Tab agents"] {
         let size = width(hint) as u16 + 2;
         if x < area.x + line.width() as u16 + size + 2 {
             break;
@@ -309,7 +305,7 @@ mod tests {
         }
         send(&mut app, "go", now);
         for id in 1..6 {
-            open(&mut app, id, "tukang", now);
+            open(&mut app, id, "Gemini 4 Neon", now);
         }
         agent(
             &mut app,
@@ -343,10 +339,10 @@ mod tests {
         let text = screen(&app, 120, 30, now);
         let status = text.lines().last().unwrap();
         for part in [
-            "claude:opus",
+            "Claude Opus 5.6",
             "↑12.0k ↓340",
             "$0.50",
-            "warung",
+            "shop",
             "/ commands",
         ] {
             assert!(status.contains(part), "{part}: {status}");
@@ -371,7 +367,7 @@ mod tests {
                 .contains("0:03  Esc to stop")
         );
         press(&mut app, KeyCode::Esc, now);
-        assert!(info(&app, now).unwrap().contains("Stopping the crew"));
+        assert!(info(&app, now).unwrap().contains("Stopping"));
     }
 
     #[test]
@@ -389,11 +385,9 @@ mod tests {
     fn completions_float_above_the_composer() {
         let (mut app, now) = app();
         type_text(&mut app, "/", now);
-        for _ in 0..9 {
-            press(&mut app, KeyCode::Down, now);
-        }
+        press(&mut app, KeyCode::Up, now);
         let text = screen(&app, 80, 24, now);
-        assert!(text.contains("/quit"), "{text}");
+        assert!(text.contains("/deploy"), "{text}");
         assert!(!text.contains("/help"));
     }
 
@@ -407,21 +401,21 @@ mod tests {
             let backend = terminal.backend();
             (backend.cursor_visible(), backend.cursor_position())
         };
-        app.composer.set("halo");
+        app.composer.set("text");
         assert_eq!(cursor(&app), (true, (7, 17).into()));
         app.composer.set("a\nb\nc\nd\ne\nf\ng\nh");
         assert_eq!(cursor(&app).1, (4, 17).into());
     }
 
     #[test]
-    fn the_first_screen_introduces_the_crew() {
+    fn the_first_screen_says_where_you_are() {
         let (app, now) = app();
         let text = screen(&app, 80, 24, now);
         for part in [
-            "kd  KerjainDong",
-            "warung",
-            "mandor     claude:opus",
-            "tukang     antigravity:neon",
+            "kd ",
+            "shop",
+            "Claude Opus 5.6",
+            "full access",
             "! boot warning",
             "press Enter",
         ] {
