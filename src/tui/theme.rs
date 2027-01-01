@@ -6,7 +6,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
 };
 
-use crate::config::{Mode, ProviderId};
+use crate::config::ProviderId;
 
 pub const BLACK: Color = Color::Rgb(0, 0, 0);
 pub const FG: Color = Color::Rgb(237, 237, 237);
@@ -245,13 +245,6 @@ impl Theme {
         }
     }
 
-    /// The gradient run there and back, so it can scroll without a seam.
-    #[must_use]
-    pub fn wave(&self, t: f32) -> Rgb {
-        let t = t.rem_euclid(1.0) * 2.0;
-        self.sweep(if t > 1.0 { 2.0 - t } else { t })
-    }
-
     /// A provider's own colour.
     #[must_use]
     pub fn provider(&self, id: ProviderId) -> Rgb {
@@ -262,22 +255,6 @@ impl Theme {
             ProviderId::Codex => Rgb(40, 212, 168),
         };
         brand.mix(self.fg, self.hush)
-    }
-
-    #[must_use]
-    pub fn mode(&self, mode: Mode) -> Rgb {
-        match mode {
-            Mode::Plan => self.sweep[2],
-            Mode::Ask => self.ok,
-            Mode::Edits => self.warn,
-            Mode::Yolo => self.err,
-        }
-    }
-
-    /// Plain text on the base background.
-    #[must_use]
-    pub fn base(&self) -> Style {
-        Style::new().fg(self.fg.into()).bg(self.bg.into())
     }
 }
 
@@ -308,15 +285,6 @@ pub const fn bold(color: Color) -> Style {
 #[must_use]
 pub const fn selected() -> Style {
     bold(FG).bg(PURPLE)
-}
-
-/// A solid chip: dark text on a colour.
-#[must_use]
-pub fn chip(theme: &Theme, color: Rgb) -> Style {
-    Style::new()
-        .fg(theme.bg.into())
-        .bg(color.into())
-        .add_modifier(Modifier::BOLD)
 }
 
 #[cfg(test)]
@@ -352,13 +320,11 @@ mod tests {
     }
 
     #[test]
-    fn gradients_hit_their_stops_and_loop() {
+    fn gradients_hit_their_stops() {
         let theme = Theme::named("neon-jakarta");
         assert_eq!(theme.sweep(0.0), theme.sweep[0]);
         assert_eq!(theme.sweep(0.5), theme.sweep[1]);
         assert_eq!(theme.sweep(9.0), theme.sweep[2]);
-        assert_eq!(theme.wave(0.0), theme.wave(1.0));
-        assert_eq!(theme.wave(0.25), theme.wave(-0.25));
     }
 
     #[test]
@@ -398,7 +364,7 @@ mod tests {
         let theme = Theme::named("");
         let mut frame = Buffer::empty(Rect::new(0, 0, 3, 1));
         frame.set_string(0, 0, "a", ink(theme.faint));
-        frame.set_string(1, 0, "b", chip(&theme, theme.warn));
+        frame.set_string(1, 0, "b", ink(BLACK).bg(WARN));
         let mut same = frame.clone();
         Depth::True.apply(&mut same, &theme);
         assert_eq!(same, frame);
@@ -418,12 +384,9 @@ mod tests {
     }
 
     #[test]
-    fn modes_and_badges_are_distinct() {
-        let theme = Theme::named("");
-        let modes: Vec<_> = Mode::ALL.map(|m| theme.mode(m)).to_vec();
+    fn badges_are_distinct() {
         let glyphs: Vec<_> = ProviderId::ALL.map(glyph).to_vec();
         for i in 0..4 {
-            assert!(!modes[i + 1..].contains(&modes[i]));
             assert!(!glyphs[i + 1..].contains(&glyphs[i]));
         }
     }

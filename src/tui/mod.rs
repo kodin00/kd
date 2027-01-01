@@ -3,9 +3,9 @@
 //! [`state::App`] is a plain value: events and keys go in, [`UiAction`]s come out, and
 //! [`render::render`] draws it. [`drive`] is the loop between those and a terminal.
 
-mod board;
 mod command;
 mod composer;
+mod crew;
 mod markdown;
 mod modal;
 mod render;

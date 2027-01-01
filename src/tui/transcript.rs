@@ -11,7 +11,7 @@ use ratatui::{
 };
 
 use super::{
-    board::verdict,
+    crew::verdict,
     markdown,
     state::{App, CacheKey, Entry, Item, Lane, Scroll},
     text::{Fold, clean, clock, one_line, put, truncate, width, wrap},
@@ -336,7 +336,12 @@ mod tests {
         assert!(!screen(&app, 80, 24, now).contains("  only here\n"));
         press(&mut app, KeyCode::Tab, now);
         let view = screen(&app, 80, 24, now);
-        for part in ["❯ the job", "only here", "Esc goes back"] {
+        for part in [
+            "tukang  antigravity:m1",
+            "❯ the job",
+            "only here",
+            "Esc goes back",
+        ] {
             assert!(view.contains(part), "{part}\n{view}");
         }
     }

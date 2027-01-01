@@ -128,7 +128,6 @@ pub struct Lane {
     pub role: String,
     pub provider: ProviderId,
     pub model: Option<String>,
-    pub title: String,
     pub status: Status,
     pub since: Instant,
     pub took: Option<Duration>,
@@ -150,7 +149,6 @@ impl Lane {
             role,
             provider,
             model: None,
-            title: String::new(),
             status: Status::Idle,
             since: now,
             took: None,
@@ -442,15 +440,6 @@ impl App {
         std::iter::once(self.mandor()).chain(rest).collect()
     }
 
-    /// Crew members without a lane on the board.
-    #[must_use]
-    pub fn bench(&self) -> Vec<&(String, String)> {
-        self.crew
-            .iter()
-            .filter(|(role, _)| role != LEAD && !self.lanes.iter().any(|lane| lane.role == *role))
-            .collect()
-    }
-
     /// Tokens and cost over every lane of this session.
     #[must_use]
     pub fn usage(&self) -> Usage {
@@ -604,7 +593,6 @@ impl App {
         let lane = &mut self.lanes[at];
         lane.provider = provider;
         lane.model = model.or(lane.model.take());
-        lane.title.clone_from(&title);
         lane.start(now);
         if id != MANDOR {
             lane.push(Item::User(title.clone()));
@@ -1264,7 +1252,6 @@ mod tests {
         assert!(matches!(items[1], Item::Sent { role, .. } if role == "tukang"));
         assert!(matches!(items[2], Item::Back { took, .. } if *took == secs(2)));
         assert_eq!(items.len(), 3);
-        assert_eq!(app.bench().len(), 1);
         // The same worker gets a second job.
         open(&mut app, 1, "tukang", now + secs(9));
         assert_eq!(app.lanes.len(), 2);
@@ -1538,7 +1525,6 @@ mod tests {
         app.on_event(EngineEvent::CrewChanged { crew }, now);
         assert_eq!(app.mandor().provider, ProviderId::Kiro);
         assert_eq!(app.mandor().model.as_deref(), Some("auto"));
-        assert_eq!(app.bench().len(), 1);
         app.on_event(EngineEvent::CrewChanged { crew: vec![] }, now);
         assert_eq!(app.mandor().provider, ProviderId::Kiro);
     }
