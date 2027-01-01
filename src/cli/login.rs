@@ -48,7 +48,7 @@ impl App<'_> {
 
     pub(super) fn login(&mut self, id: ProviderId, method: Option<&str>) -> Result<()> {
         let args = auth::login_args(id, method)?;
-        let (config, _) = Config::load(&self.paths)?;
+        let config = Config::load(&self.paths)?;
         let spec = self.vendor(&config, id)?;
         let name = id.label();
         writeln!(
@@ -64,7 +64,7 @@ impl App<'_> {
             Status::SignedOut => bail!("{name} still says you are signed out"),
             Status::Unknown => self.try_out(id, spec)?,
         }
-        writeln!(self.out, "{} {name} is ready. Gas!", self.style.good("✓"))?;
+        writeln!(self.out, "{} {name} is ready.", self.style.good("✓"))?;
         Ok(())
     }
 
@@ -100,7 +100,7 @@ impl App<'_> {
 
     pub(super) fn logout(&mut self, id: ProviderId) -> Result<()> {
         let args = auth::logout_args(id)?;
-        let (config, _) = Config::load(&self.paths)?;
+        let config = Config::load(&self.paths)?;
         if !auth::hand_over(&self.vendor(&config, id)?, args)?.success() {
             bail!("{} did not finish signing out", id.label());
         }

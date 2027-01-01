@@ -38,7 +38,7 @@ impl Style {
         self.paint("1;31", text)
     }
 
-    pub fn crew(self, text: &str) -> String {
+    pub fn agent(self, text: &str) -> String {
         self.paint("1;35", text)
     }
 
@@ -63,7 +63,7 @@ mod tests {
             Style::good,
             Style::warn,
             Style::bad,
-            Style::crew,
+            Style::agent,
             Style::strong,
             Style::dim,
         ] {

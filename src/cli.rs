@@ -6,7 +6,6 @@ mod login;
 mod style;
 
 use std::{
-    collections::BTreeMap,
     env, fs,
     io::{self, IsTerminal, Read, Write},
     os::unix::process::CommandExt,
@@ -32,9 +31,10 @@ use signal_hook::{
 };
 
 use crate::{
-    config::{Config, Mode, ProviderId},
-    engine::{self, Engine, Setup},
+    config::{Config, ProviderId},
+    engine::{self, Engine, Setup, models},
     event::{EngineEvent, UiAction},
+    git::Repo,
     mcp::{
         catalog::{self, Transport},
         server,
@@ -47,7 +47,7 @@ use crate::{
 
 use style::Style;
 
-/// The commented half of a config file that says what kd does anyway.
+/// A commented config file that says what kd does anyway.
 const TEMPLATE: &str = include_str!("cli/config.toml");
 
 const EXAMPLES: &str = "\
@@ -55,12 +55,12 @@ Examples:
   kd                                    open the terminal interface
   kd run \"fix the failing test\"         one prompt, no interface
   git diff | kd run \"review this\" -     add standard input to the prompt
-  kd --crew tukang=claude:sonnet        change a seat for this session
+  kd -m claude:opus                     talk to this model, for this session
   kd -c                                 continue the last session here
   kd login kiro                         sign in with the vendor's own login";
 
 #[derive(Debug, Parser)]
-#[command(name = "kd", version, about = "KerjainDong: one terminal, a whole crew of coding agents.", after_help = EXAMPLES)]
+#[command(name = "kd", version, about = "Claude Code, Antigravity, Kiro and Codex in one terminal.", after_help = EXAMPLES)]
 struct Cli {
     #[command(flatten)]
     flags: Flags,
@@ -73,12 +73,9 @@ struct Flags {
     /// Work in this directory instead of the current one
     #[arg(short = 'C', long, global = true, value_name = "PATH")]
     dir: Option<PathBuf>,
-    /// What the crew may do without asking
-    #[arg(short, long, global = true, value_parser = modes())]
-    mode: Option<Mode>,
-    /// Seat a crew member, e.g. `tukang=antigravity:neon`. Repeatable
-    #[arg(long, global = true, value_name = "ROLE=PROVIDER[:MODEL][/EFFORT]")]
-    crew: Vec<String>,
+    /// Talk to this model, e.g. `claude:opus`, `codex:gpt-6.2-sol/high` or just `neon`
+    #[arg(short, long, global = true, value_name = "MODEL")]
+    model: Option<String>,
     /// Continue the last session in this directory
     #[arg(short, long = "continue", global = true, conflicts_with = "resume")]
     continue_last: bool,
@@ -112,8 +109,8 @@ enum Cmd {
     },
     /// Check what is installed and signed in
     Doctor,
-    /// Show who sits where
-    Crew,
+    /// List the models of every provider you are signed in to
+    Models,
     /// List the skills found in your harnesses
     Skills,
     /// List, trust and run the MCP servers found in your harnesses
@@ -123,12 +120,8 @@ enum Cmd {
     },
     /// List this directory's sessions
     Sessions,
-    /// Write a config file to start from
-    Init {
-        /// Write your own config instead of this project's crew
-        #[arg(long)]
-        user: bool,
-    },
+    /// Write your config file, with every setting explained
+    Init,
     /// Print a shell completion script
     Completions { shell: Shell },
     /// Connect an agent to the running kd. Agents start this, not people
@@ -147,10 +140,6 @@ enum Mcp {
     /// Become a trusted server. Agents start this, not people
     #[command(hide = true)]
     Exec { name: String },
-}
-
-fn modes() -> impl TypedValueParser<Value = Mode> {
-    PossibleValuesParser::new(Mode::ALL.map(Mode::id)).try_map(|value| value.parse::<Mode>())
 }
 
 fn providers() -> impl TypedValueParser<Value = ProviderId> {
@@ -223,14 +212,14 @@ impl App<'_> {
         match cli.command {
             None => return self.interface(&flags),
             Some(Cmd::Run { prompt, json }) => return self.run(&flags, &prompt, json),
-            Some(Cmd::Doctor) => return self.doctor(&flags),
+            Some(Cmd::Doctor) => return self.doctor(),
             Some(Cmd::Login { provider, method }) => self.login(provider, method.as_deref())?,
             Some(Cmd::Logout { provider }) => self.logout(provider)?,
-            Some(Cmd::Crew) => self.crew(&flags)?,
+            Some(Cmd::Models) => self.models()?,
             Some(Cmd::Skills) => self.skills()?,
             Some(Cmd::Mcp { command }) => self.mcp(command.unwrap_or(Mcp::List))?,
             Some(Cmd::Sessions) => self.sessions()?,
-            Some(Cmd::Init { user }) => self.init(user)?,
+            Some(Cmd::Init) => self.init()?,
             Some(Cmd::Completions { shell }) => {
                 clap_complete::generate(shell, &mut Cli::command(), "kd", &mut self.out);
             }
@@ -239,29 +228,17 @@ impl App<'_> {
         Ok(ExitCode::SUCCESS)
     }
 
-    /// The config with the flags on top, and what was wrong with the files.
-    fn config(&self, flags: &Flags) -> Result<(Config, Vec<String>)> {
-        let (mut config, warnings) = Config::load(&self.paths)?;
-        if let Some(mode) = flags.mode {
-            config.mode = mode;
-        }
-        for assignment in &flags.crew {
-            config.seat(assignment)?;
-        }
-        Ok((config, warnings))
-    }
-
-    fn setup(&self, flags: &Flags, config: Config, interactive: bool) -> Result<Setup> {
+    fn setup(&self, flags: &Flags) -> Result<Setup> {
         let resume = match (&flags.resume, flags.continue_last) {
             (None, false) => None,
             (id, _) => Some(Session::find(&self.paths, id.as_deref())?),
         };
         Ok(Setup {
-            config,
+            config: Config::load(&self.paths)?,
             paths: self.paths.clone(),
             path: self.path.clone(),
             kd: self.kd.clone(),
-            interactive,
+            model: flags.model.clone(),
             resume,
         })
     }
@@ -270,26 +247,27 @@ impl App<'_> {
         if !self.terminal {
             bail!("the interface needs a terminal. For scripts there is `kd run \"<prompt>\"`");
         }
-        let (config, mut notices) = self.config(flags)?;
-        notices.extend(catalog::discover(&self.paths).1);
+        let (sender, events) = mpsc::channel::<EngineEvent>();
+        let (actions, inbox) = mpsc::channel();
+        let engine = Engine::new(self.setup(flags)?, sender)?;
         let boot = tui::Boot {
             project: self.project(),
-            branch: None,
-            model: None,
+            branch: Repo::find(&self.paths.project).and_then(|repo| repo.branch()),
+            model: engine.model(),
             skills: skills::discover(&self.paths)
                 .into_iter()
                 .map(|skill| skill.name)
                 .collect(),
-            notices,
+            notices: Vec::new(),
         };
-        let setup = self.setup(flags, config, true)?;
-        let (sender, events) = mpsc::channel::<EngineEvent>();
-        let (actions, inbox) = mpsc::channel();
-        let engine = Engine::new(setup, sender)?;
-        watch_signals(actions.clone())?;
+        let signals = watch_signals(actions.clone())?;
         let worker = thread::spawn(move || engine.run(&inbox));
-        let shown = tui::run(boot, &events, &actions, &mut |provider, method| {
-            self.login(provider, method)
+        let shown = tui::run(boot, &events, &actions, &mut |id, method| {
+            // Ctrl+C is for the vendor's login then, and both of us get it.
+            signals.away.store(true, Ordering::SeqCst);
+            let result = self.login(id, method);
+            signals.away.store(false, Ordering::SeqCst);
+            result
         });
         // Workers clean up their worktrees before kd leaves. Both may already be gone.
         let _ = actions.send(UiAction::Quit);
@@ -299,15 +277,11 @@ impl App<'_> {
 
     fn run(&mut self, flags: &Flags, words: &[String], json: bool) -> Result<ExitCode> {
         let prompt = self.prompt(words)?;
-        let (config, warnings) = self.config(flags)?;
-        for warning in warnings {
-            writeln!(self.err, "{} {}", self.style.warn("!"), clean(&warning))?;
-        }
-        let setup = self.setup(flags, config, false)?;
+        let setup = self.setup(flags)?;
         let (sender, events) = mpsc::channel();
         let (actions, inbox) = mpsc::channel();
         let engine = Engine::new(setup, sender)?;
-        let stopped = watch_signals(actions.clone())?;
+        let signals = watch_signals(actions.clone())?;
         let worker = thread::spawn(move || engine.run(&inbox));
         actions.send(UiAction::Prompt(prompt))?;
         let mut printer = headless::Printer::new(json, self.style, self.out, self.err);
@@ -315,7 +289,7 @@ impl App<'_> {
         let _ = actions.send(UiAction::Quit);
         let _ = worker.join();
         let failed = result?;
-        Ok(match (stopped.load(Ordering::SeqCst), failed) {
+        Ok(match (signals.stopped.load(Ordering::SeqCst), failed) {
             (true, _) => ExitCode::from(130),
             (false, true) => ExitCode::FAILURE,
             (false, false) => ExitCode::SUCCESS,
@@ -346,16 +320,25 @@ impl App<'_> {
         Ok(prompt)
     }
 
-    fn crew(&mut self, flags: &Flags) -> Result<()> {
-        let (config, warnings) = self.config(flags)?;
-        for (name, spec) in config.roster() {
-            let about = config
-                .crew
-                .get(&name)
-                .map_or("", |role| role.about.as_str());
-            self.row(&name, &spec, about)?;
+    fn models(&mut self) -> Result<()> {
+        let config = Config::load(&self.paths)?;
+        let offers = models::ask_all(&config, &self.paths, &self.path, &ProviderId::ALL);
+        for (id, offer) in offers {
+            writeln!(self.out, "{}", self.style.strong(id.label()))?;
+            match offer {
+                Ok(models) => {
+                    for model in models {
+                        self.row(&model.name, &format!("{id}:{}", model.id), &model.about)?;
+                    }
+                }
+                Err(problem) => {
+                    let line = self.style.dim(&clean(&problem));
+                    writeln!(self.out, "{line}")?;
+                }
+            }
+            writeln!(self.out)?;
         }
-        self.warn(&warnings)
+        Ok(())
     }
 
     fn skills(&mut self) -> Result<()> {
@@ -457,23 +440,15 @@ impl App<'_> {
         Ok(())
     }
 
-    fn init(&mut self, user: bool) -> Result<()> {
-        let dir = if user {
-            self.paths.config.clone()
-        } else {
-            self.paths.project.join(".kd")
-        };
-        let (settings, crew) = TEMPLATE.split_once("# crew\n").unwrap_or_default();
-        let settings = if user { settings } else { "" };
-        let seats = toml::to_string(&BTreeMap::from([("crew", Config::default().crew)]))?;
-        let text = format!("{settings}{crew}{seats}");
-        fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+    fn init(&mut self) -> Result<()> {
+        let dir = &self.paths.config;
+        fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
         let file = dir.join("config.toml");
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&file)
-            .and_then(|mut opened| opened.write_all(text.as_bytes()))
+            .and_then(|mut opened| opened.write_all(TEMPLATE.as_bytes()))
             .with_context(|| format!("could not write {}", file.display()))?;
         writeln!(
             self.out,
@@ -484,13 +459,12 @@ impl App<'_> {
         Ok(())
     }
 
-    /// The project directory, with `~` for the home directory.
+    /// The name of the project directory.
     fn project(&self) -> String {
-        match self.paths.project.strip_prefix(&self.paths.home) {
-            Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
-            Ok(rest) => format!("~/{}", rest.display()),
-            Err(_) => self.paths.project.display().to_string(),
-        }
+        self.paths.project.file_name().map_or_else(
+            || self.paths.project.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        )
     }
 
     /// One line of a listing: a name, a short fact and the rest dimmed.
@@ -500,8 +474,8 @@ impl App<'_> {
         let line = format!(
             "{}{}  {fact}{}  {}",
             self.style.strong(&name),
-            pad(&name, 22),
-            pad(&fact, 22),
+            pad(&name, 26),
+            pad(&fact, 32),
             self.style.dim(&rest)
         );
         writeln!(self.out, "{}", line.trim_end())?;
@@ -521,21 +495,33 @@ fn pad(text: &str, width: usize) -> String {
     " ".repeat(width.saturating_sub(tui::text::width(text)))
 }
 
+/// What happened to the signals kd got.
+#[derive(Clone, Default)]
+struct Watch {
+    /// One of them stopped kd.
+    stopped: Arc<AtomicBool>,
+    /// Another program has the terminal, so Ctrl+C is not meant for kd.
+    away: Arc<AtomicBool>,
+}
+
 /// Turns the first signal into a clean stop. The second one ends kd on the spot.
-fn watch_signals(actions: Sender<UiAction>) -> Result<Arc<AtomicBool>> {
+fn watch_signals(actions: Sender<UiAction>) -> Result<Watch> {
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
-    let stopped = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&stopped);
+    let watch = Watch::default();
+    let Watch { stopped, away } = watch.clone();
     thread::spawn(move || {
-        for _ in &mut signals {
-            if flag.swap(true, Ordering::SeqCst) {
+        for signal in &mut signals {
+            if signal == SIGINT && away.load(Ordering::SeqCst) {
+                continue;
+            }
+            if stopped.swap(true, Ordering::SeqCst) {
                 std::process::exit(130);
             }
             let _ = actions.send(UiAction::Cancel);
             let _ = actions.send(UiAction::Quit);
         }
     });
-    Ok(stopped)
+    Ok(watch)
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! kd, short for "KerjainDong": one terminal, a whole crew of coding agents.
+//! kd: Claude Code, Antigravity, Kiro and Codex in one terminal.
 
 pub mod cli;
 pub mod config;

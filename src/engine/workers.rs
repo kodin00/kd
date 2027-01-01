@@ -1,4 +1,4 @@
-//! Delegated work: the tools an orchestrator sees, and the workers behind them.
+//! Delegated work: the tools the user's model has for it, and the workers behind them.
 
 use std::{
     path::PathBuf,
@@ -12,23 +12,24 @@ use serde_json::{Value, json};
 
 use super::{LaneHost, Shared, lock, prompts};
 use crate::{
-    config::{Isolation, LEAD, Mode, Role, canonical_role},
-    event::{AgentEvent, Decision, EngineEvent, LaneStatus, MAIN, PermissionRequest, ToolKind},
+    config::{Mode, ProviderId},
+    event::{AgentEvent, EngineEvent, LaneStatus},
     git::Patch,
     mcp::server::{Tool, Tools},
     process::Cancel,
-    provider::{self, Host, policy},
-    session::shorten,
+    provider::{self, Host},
+    session::{Choice, shorten},
     skills,
 };
 
-/// Below the tool timeout of every harness kd knows. The orchestrator simply waits again.
+/// Below the tool timeout of every harness kd knows. The model simply waits again.
 const MAX_WAIT: u64 = 50;
 
 /// One delegated task.
 pub struct Task {
     id: String,
-    role: String,
+    /// Full name of the model that does it.
+    model: String,
     title: String,
     status: LaneStatus,
     /// Holds one of the parallel slots.
@@ -38,7 +39,7 @@ pub struct Task {
     branch: Option<String>,
     images: Vec<PathBuf>,
     applied: bool,
-    /// The orchestrator has seen the result.
+    /// The model that delegated it has seen the result.
     delivered: bool,
     cancel: Cancel,
 }
@@ -51,7 +52,7 @@ impl Task {
     pub(super) fn view(&self) -> Value {
         let mut view = json!({
             "task_id": self.id,
-            "role": self.role,
+            "model": self.model,
             "title": self.title,
             "status": match self.status {
                 LaneStatus::Running if !self.started => json!("queued"),
@@ -80,7 +81,7 @@ impl Task {
     }
 }
 
-/// The MCP tools. Crew members only get the skill tools, so delegation never nests.
+/// The MCP tools. Workers only get the skill tools, so delegation never nests.
 pub struct KdTools {
     pub(super) shared: Arc<Shared>,
     pub(super) lead: bool,
@@ -112,17 +113,17 @@ impl Tools for KdTools {
         ];
         if self.lead {
             tools.extend([
-                Tool { name: "crew", description: "List crew members: provider, model, strengths, and whether they are available.", schema: object(json!({}), &[]), read_only: true },
+                Tool { name: "list_models", description: "List the models that can take a task, from every provider the user is signed in to.", schema: object(json!({}), &[]), read_only: true },
                 Tool {
                     name: "delegate_task",
-                    description: "Give one crew member one task. Returns a task_id at once; the work runs in the background. Start independent tasks together. The member sees only `task`. No secrets in it.",
+                    description: "Give one task to another model. Only when the user asked you to delegate or to involve that model. Returns a task_id at once; the work runs in the background. Start independent tasks together. The model sees only `task`. No secrets in it.",
                     schema: object(
                         json!({
-                            "role": text("Crew member, e.g. tukang."),
-                            "title": text("A few words for the user's crew board."),
+                            "model": text("The model the user named, or `provider:id[/effort]` from list_models."),
+                            "title": text("A few words that tell the user what it does."),
                             "task": text("Complete brief: goal, files, constraints, how to verify."),
                         }),
-                        &["role", "title", "task"],
+                        &["model", "title", "task"],
                     ),
                     read_only: false,
                 },
@@ -162,9 +163,9 @@ impl Tools for KdTools {
                         .with_context(|| format!("no skill `{wanted}`, see list_skills"))?,
                 )
             }
-            "crew" if self.lead => Ok(self.crew()),
+            "list_models" if self.lead => Ok(list_models(&self.shared)),
             "delegate_task" if self.lead => {
-                delegate(&self.shared, text("role")?, text("title")?, text("task")?)
+                delegate(&self.shared, text("model")?, text("title")?, text("task")?)
             }
             "task_wait" if self.lead => {
                 let ids: Vec<&str> = arguments["task_ids"]
@@ -191,27 +192,29 @@ impl Tools for KdTools {
     }
 }
 
-impl KdTools {
-    fn crew(&self) -> String {
-        let config = lock(&self.shared.config).clone();
-        let members: Vec<_> = config
-            .crew
-            .iter()
-            .filter(|(name, _)| name.as_str() != LEAD)
-            .map(|(name, role)| {
-                let found = provider::locate(role.provider, &config.provider(role.provider), &self.shared.paths, &self.shared.path);
-                json!({
-                    "role": name,
-                    "provider": role.provider,
-                    "model": role.model.as_deref().unwrap_or("provider default"),
-                    "about": role.about,
-                    "isolated": role.isolation == Isolation::Worktree && self.shared.repo.is_some(),
-                    "available": found.map_or_else(|error| json!(error.to_string()), |_| json!(true)),
-                })
-            })
-            .collect();
-        json!(members).to_string()
-    }
+fn list_models(shared: &Shared) -> String {
+    let providers: Vec<_> = shared
+        .offers(&ProviderId::ALL)
+        .into_iter()
+        .map(|(id, models)| match models {
+            Ok(models) => {
+                let models: Vec<_> = models
+                    .iter()
+                    .map(|model| {
+                        json!({
+                            "model": format!("{id}:{}", model.id),
+                            "name": model.name,
+                            "about": model.about,
+                            "efforts": model.efforts,
+                        })
+                    })
+                    .collect();
+                json!({"provider": id, "models": models})
+            }
+            Err(problem) => json!({"provider": id, "not_available": problem}),
+        })
+        .collect();
+    json!(providers).to_string()
 }
 
 fn with_task<T>(shared: &Shared, id: &str, act: impl FnOnce(&mut Task) -> T) -> Result<T> {
@@ -223,29 +226,8 @@ fn with_task<T>(shared: &Shared, id: &str, act: impl FnOnce(&mut Task) -> T) -> 
     Ok(act(task))
 }
 
-fn delegate(shared: &Arc<Shared>, role: &str, title: &str, brief: &str) -> Result<String> {
-    let name = canonical_role(role);
-    let config = lock(&shared.config).clone();
-    let member = config
-        .crew
-        .get(&name)
-        .filter(|_| name != LEAD)
-        .with_context(|| {
-            let names: Vec<_> = config
-                .crew
-                .keys()
-                .filter(|key| *key != LEAD)
-                .map(String::as_str)
-                .collect();
-            format!("no crew member `{role}`. Pick one of: {}", names.join(", "))
-        })?;
-    // Fail now rather than in the background when the CLI is missing.
-    provider::locate(
-        member.provider,
-        &config.provider(member.provider),
-        &shared.paths,
-        &shared.path,
-    )?;
+fn delegate(shared: &Arc<Shared>, model: &str, title: &str, brief: &str) -> Result<String> {
+    let choice = shared.resolve(model)?;
     let cancel = lock(&shared.cancel).child();
     if cancel.is_cancelled() {
         bail!("the user stopped this turn");
@@ -255,7 +237,7 @@ fn delegate(shared: &Arc<Shared>, role: &str, title: &str, brief: &str) -> Resul
     let title = shorten(title, 80);
     lock(&shared.tasks).push(Task {
         id: id.clone(),
-        role: name.clone(),
+        model: choice.model.name.clone(),
         title: title.clone(),
         status: LaneStatus::Running,
         started: false,
@@ -269,9 +251,9 @@ fn delegate(shared: &Arc<Shared>, role: &str, title: &str, brief: &str) -> Resul
     });
     shared.emit(EngineEvent::LaneOpened {
         lane,
-        name: name.clone(),
-        provider: member.provider,
-        model: member.model.clone(),
+        name: choice.model.name.clone(),
+        provider: choice.model.provider,
+        model: Some(choice.model.id.clone()),
         title,
     });
     let worker = Worker {
@@ -281,19 +263,17 @@ fn delegate(shared: &Arc<Shared>, role: &str, title: &str, brief: &str) -> Resul
             cancel,
         },
         id: id.clone(),
-        name,
-        role: member.clone(),
+        choice: choice.clone(),
         brief: brief.to_string(),
     };
     thread::spawn(move || worker.run());
-    Ok(json!({"task_id": id, "status": "running", "next": "Start other independent tasks, then call task_wait."}).to_string())
+    Ok(json!({"task_id": id, "model": choice.model.name, "status": "running", "next": "Start other independent tasks, then call task_wait."}).to_string())
 }
 
 struct Worker {
     host: LaneHost,
     id: String,
-    name: String,
-    role: Role,
+    choice: Choice,
     brief: String,
 }
 
@@ -384,14 +364,9 @@ impl Worker {
 
     fn work(&self) -> Result<Outcome> {
         let shared = &self.host.shared;
-        let mode = shared.mode();
         let session = lock(&shared.session).id.clone();
-        let repo = shared
-            .repo
-            .as_ref()
-            .filter(|_| self.role.isolation == Isolation::Worktree && mode != Mode::Plan);
-        let Some(repo) = repo else {
-            return self.ask_agent(shared.paths.project.clone(), false, mode);
+        let Some(repo) = &shared.repo else {
+            return self.ask_agent(shared.paths.project.clone(), false);
         };
         let path = shared
             .paths
@@ -404,9 +379,8 @@ impl Worker {
             let base = repo.snapshot(&format!("refs/kd/{session}/{}-base", self.id))?;
             (base.clone(), repo.add_worktree(&path, &base)?)
         };
-        // Edits stay in the worktree until `task_apply` brings them in, and that one asks.
-        let inside = if mode == Mode::Ask { Mode::Edits } else { mode };
-        let result = self.ask_agent(tree.workdir(), true, inside);
+        // Edits stay in the worktree until `task_apply` brings them in.
+        let result = self.ask_agent(tree.workdir(), true);
         let _guard = lock(&shared.git);
         // Partial work is kept too: the branch outlives a failed or cancelled worker.
         let branch = format!("kd/{session}/{}", self.id);
@@ -426,11 +400,11 @@ impl Worker {
         Ok(outcome)
     }
 
-    fn ask_agent(&self, cwd: PathBuf, isolated: bool, mode: Mode) -> Result<Outcome> {
+    fn ask_agent(&self, cwd: PathBuf, isolated: bool) -> Result<Outcome> {
         let shared = &self.host.shared;
-        let instructions = prompts::worker(&self.name, &self.role, &shared.skills, isolated);
-        let mut agent = provider::connect(shared.launch(&self.role, cwd, instructions, false)?);
-        let reply = agent.turn(&self.brief, mode, &self.host)?;
+        let instructions = prompts::worker(&shared.skills, isolated);
+        let mut agent = provider::connect(shared.launch(&self.choice, cwd, instructions, false)?);
+        let reply = agent.turn(&self.brief, Mode::Yolo, &self.host)?;
         let images = shared.keep_images(&reply.images, &self.id);
         for path in &images {
             self.host.emit(AgentEvent::Image { path: path.clone() });
@@ -449,7 +423,7 @@ impl Worker {
         if let Some(patch) = &outcome.patch {
             summary = format!("{summary}\n{}", patch.stat);
         }
-        // Missing only after /new cleared the board.
+        // Missing only after /new forgot the tasks.
         let _ = with_task(shared, &self.id, |task| {
             task.status = status;
             task.report = outcome.report;
@@ -520,38 +494,6 @@ fn apply(shared: &Arc<Shared>, id: &str) -> Result<String> {
     if applied {
         bail!("{id} is already applied");
     }
-    let mode = shared.mode();
-    let allowed = match policy::decide(mode, ToolKind::Edit, &patch.files, &repo.top) {
-        Some(decision) => decision,
-        None => {
-            let cancel = lock(&shared.cancel).clone();
-            LaneHost {
-                shared: Arc::clone(shared),
-                lane: MAIN,
-                cancel,
-            }
-            .ask(PermissionRequest {
-                title: format!("Apply the changes of {id}"),
-                detail: patch
-                    .files
-                    .iter()
-                    .map(|file| repo.top.join(file).display().to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                kind: ToolKind::Edit,
-            })
-        }
-    };
-    if allowed == Decision::Deny {
-        bail!(
-            "not allowed: {}",
-            if mode == Mode::Plan {
-                "kd is in plan mode"
-            } else {
-                "the user declined"
-            }
-        );
-    }
     let _guard = lock(&shared.git);
     repo.apply(&patch).with_context(|| {
         format!("nothing was changed, because the patch no longer fits. The work is on branch `{}`; bring it in by hand", branch.as_deref().unwrap_or_default())
@@ -570,8 +512,8 @@ fn apply(shared: &Arc<Shared>, id: &str) -> Result<String> {
     ))
 }
 
-/// Waits for the crew after the orchestrator stopped talking. Returns the results it has not read,
-/// or `None` when there are none.
+/// Waits for the workers after the user's model stopped talking. Returns the results it has not
+/// read, or `None` when there are none.
 pub fn collect(shared: &Shared, cancel: &Cancel) -> Option<String> {
     let mut tasks = lock(&shared.tasks);
     while tasks.iter().any(|task| !task.finished()) {

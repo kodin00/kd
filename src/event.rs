@@ -5,7 +5,7 @@
 
 use std::{path::PathBuf, sync::mpsc::Sender};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{Mode, ProviderId};
 
@@ -38,7 +38,7 @@ impl Usage {
 }
 
 /// A model the user can talk to or have work delegated to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub provider: ProviderId,
     /// What the provider's CLI takes, e.g. `claude-opus-5-6`.

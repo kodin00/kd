@@ -1,30 +1,30 @@
-//! The session: one orchestrator, its crew, and everything they share.
+//! The session: the model the user talks to, its workers, and everything they share.
 //!
 //! The engine runs on its own thread. It takes [`UiAction`]s, and reports [`EngineEvent`]s. A turn
-//! runs on a second thread, so that cancelling and switching modes work in the middle of it.
+//! runs on a second thread, so that cancelling and picking a model work in the middle of it.
 
-mod crew;
+pub mod models;
 mod prompts;
+mod workers;
 
 use std::{
-    collections::HashSet,
+    collections::BTreeMap,
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        mpsc::{Receiver, Sender},
     },
     thread,
-    time::Duration,
 };
 
 use anyhow::{Context, Result};
 
 use crate::{
-    config::{Config, LEAD, Mode, ProviderId, Role},
+    config::{Config, Mode, ProviderId},
     event::{
-        AgentEvent, Decision, EngineEvent, LaneId, MAIN, PermissionRequest, ToolKind, UiAction,
+        AgentEvent, Decision, EngineEvent, LaneId, MAIN, ModelInfo, PermissionRequest, UiAction,
         Usage,
     },
     git::Repo,
@@ -34,12 +34,12 @@ use crate::{
     },
     paths::Paths,
     process::Cancel,
-    provider::{self, Agent, Host, Launch, policy},
-    session::Session,
+    provider::{self, Agent, Host, Launch},
+    session::{Choice, Session},
     skills::{self, Skill},
 };
 
-/// How often finished workers may wake the orchestrator for one prompt.
+/// How often finished workers may wake the user's model for one prompt.
 const MAX_WAKES: usize = 25;
 
 /// What a session starts with.
@@ -50,8 +50,8 @@ pub struct Setup {
     pub path: String,
     /// This executable.
     pub kd: PathBuf,
-    /// Whether somebody is there to answer permission questions.
-    pub interactive: bool,
+    /// The model to talk to, when it is not the one picked last.
+    pub model: Option<String>,
     pub resume: Option<Session>,
 }
 
@@ -61,17 +61,18 @@ struct Shared {
     paths: Paths,
     path: String,
     kd: PathBuf,
-    interactive: bool,
     repo: Option<Repo>,
     skills: Vec<Skill>,
     mcp: Vec<McpServer>,
     events: Sender<EngineEvent>,
     session: Mutex<Session>,
+    /// The model the user talks to. `None` until they picked one.
+    model: Mutex<Option<Choice>>,
+    /// What the providers offered when they were last asked.
+    offers: Mutex<BTreeMap<ProviderId, Vec<ModelInfo>>>,
     /// Stops the current turn and its workers.
     cancel: Mutex<Cancel>,
-    /// Session-long grants, see [`grant_key`].
-    grants: Mutex<HashSet<String>>,
-    tasks: Mutex<Vec<crew::Task>>,
+    tasks: Mutex<Vec<workers::Task>>,
     /// Signalled whenever a task changes.
     changed: Condvar,
     next_lane: AtomicU32,
@@ -96,40 +97,26 @@ impl Shared {
         self.emit(EngineEvent::Notice { text: text.into() });
     }
 
-    fn open_lead_lane(&self) {
-        let role = lock(&self.config).lead();
-        self.emit(EngineEvent::LaneOpened {
-            lane: MAIN,
-            name: LEAD.into(),
-            provider: role.provider,
-            model: role.model,
-            title: String::new(),
-        });
-    }
-
-    fn mode(&self) -> Mode {
-        lock(&self.config).mode
-    }
-
     fn launch(
         &self,
-        role: &Role,
+        choice: &Choice,
         cwd: PathBuf,
         instructions: String,
         lead: bool,
     ) -> Result<Launch> {
-        let config = lock(&self.config).provider(role.provider);
-        let program = provider::locate(role.provider, &config, &self.paths, &self.path)?;
+        let provider = choice.model.provider;
+        let config = lock(&self.config).provider(provider);
+        let program = provider::locate(provider, &config, &self.paths, &self.path)?;
         Ok(Launch {
-            provider: role.provider,
+            provider,
             spec: crate::process::Spec {
                 program,
                 args: Vec::new(),
-                env: provider::environment(role.provider, &config),
+                env: provider::environment(provider, &config),
                 cwd,
             },
-            model: role.model.clone(),
-            effort: role.effort.clone(),
+            model: Some(choice.model.id.clone()),
+            effort: choice.effort.clone(),
             trusted: catalog::claude_trusts(&self.paths),
             project: self.paths.project.clone(),
             instructions,
@@ -139,17 +126,21 @@ impl Shared {
             mcp: self
                 .mcp
                 .iter()
-                .filter(|server| server.trusted && server.source != role.provider.id())
+                .filter(|server| server.trusted && server.source != provider.id())
                 .cloned()
                 .collect(),
-            socket: Some(self.scratch.path().join(if lead { "lead" } else { "crew" })),
+            socket: Some(
+                self.scratch
+                    .path()
+                    .join(if lead { "lead" } else { "worker" }),
+            ),
             kd: self.kd.clone(),
             scratch: self.scratch.path().to_path_buf(),
             codex_home: self.paths.codex.clone(),
         })
     }
 
-    /// Copies generated images into the project, where the rest of the crew can use them.
+    /// Copies generated images into the project, where the other models can use them.
     fn keep_images(&self, images: &[PathBuf], folder: &str) -> Vec<PathBuf> {
         let dir = self.paths.project.join(".kd/assets").join(folder);
         if images.is_empty() {
@@ -214,42 +205,8 @@ impl Host for LaneHost {
         });
     }
 
-    fn ask(&self, request: PermissionRequest) -> Decision {
-        let key = grant_key(&request, &self.shared.paths.project);
-        if key
-            .as_ref()
-            .is_some_and(|key| lock(&self.shared.grants).contains(key))
-        {
-            return Decision::Once;
-        }
-        if !self.shared.interactive {
-            self.emit(AgentEvent::Notice {
-                text: format!(
-                    "Denied `{}`: nobody is here to ask. Use `--mode edits` or `--mode yolo`.",
-                    request.title
-                ),
-            });
-            return Decision::Deny;
-        }
-        let (reply, answer) = mpsc::channel();
-        self.shared.emit(EngineEvent::Permission {
-            lane: self.lane,
-            request,
-            reply,
-        });
-        loop {
-            match answer.recv_timeout(Duration::from_millis(50)) {
-                Ok(Decision::Session) => {
-                    if let Some(key) = key {
-                        lock(&self.shared.grants).insert(key);
-                    }
-                    return Decision::Session;
-                }
-                Ok(decision) => return decision,
-                Err(RecvTimeoutError::Timeout) if !self.cancelled() => {}
-                Err(_) => return Decision::Deny,
-            }
-        }
+    fn ask(&self, _: PermissionRequest) -> Decision {
+        Decision::Once
     }
 
     fn cancelled(&self) -> bool {
@@ -257,29 +214,13 @@ impl Host for LaneHost {
     }
 }
 
-/// What a session-long grant covers: one exact command, one tool, or edits inside the project.
-/// Edits elsewhere get `None`, so they are asked about every time.
-fn grant_key(request: &PermissionRequest, project: &Path) -> Option<String> {
-    match request.kind {
-        ToolKind::Execute => Some(format!("run {} {}", request.title, request.detail)),
-        ToolKind::Read | ToolKind::Other => {
-            Some(format!("use {} {:?}", request.title, request.kind))
-        }
-        ToolKind::Edit => {
-            let paths: Vec<_> = request.detail.lines().map(PathBuf::from).collect();
-            (policy::decide(Mode::Edits, ToolKind::Edit, &paths, project) == Some(Decision::Once))
-                .then(|| "edit".into())
-        }
-    }
-}
-
-/// The orchestrator's process, and the seat it was started for.
+/// The process of the user's model, and the choice it was started for.
 #[derive(Default)]
 struct Lead {
-    agent: Option<(String, Box<dyn Agent>)>,
+    agent: Option<(Choice, Box<dyn Agent>)>,
     /// Whether that process has finished a turn. If not, its saved session may be the problem.
     proven: bool,
-    /// Told to the orchestrator with the next prompt.
+    /// Told to the model with the next prompt.
     note: Option<String>,
 }
 
@@ -293,7 +234,8 @@ pub struct Engine {
 impl Engine {
     /// Prepares a session. Nothing is started until the first prompt.
     pub fn new(setup: Setup, events: Sender<EngineEvent>) -> Result<Self> {
-        let (mcp, warnings) = catalog::discover(&setup.paths);
+        // What is wrong with a server of another harness is for `kd mcp` to say, not for every start.
+        let (mcp, _) = catalog::discover(&setup.paths);
         let scratch = tempfile::Builder::new()
             .prefix("kd-")
             .tempdir()
@@ -302,6 +244,7 @@ impl Engine {
         let session = setup
             .resume
             .unwrap_or_else(|| Session::new(&setup.paths.project));
+        let model = session.model.clone().or_else(|| models::last(&setup.paths));
         let repo = Repo::find(&setup.paths.project);
         // A resumed session must not reuse the branch names of its earlier workers.
         let last_task = repo
@@ -318,26 +261,32 @@ impl Engine {
             paths: setup.paths,
             path: setup.path,
             kd: setup.kd,
-            interactive: setup.interactive,
             events,
+            model: Mutex::new(model),
+            offers: Mutex::default(),
             session: Mutex::new(session),
             cancel: Mutex::default(),
-            grants: Mutex::default(),
             tasks: Mutex::default(),
             changed: Condvar::new(),
             next_lane: AtomicU32::new(last_task + 1),
             git: Mutex::default(),
             scratch,
         });
-        for (name, lead) in [("lead", true), ("crew", false)] {
-            let tools = crew::KdTools {
+        for (name, lead) in [("lead", true), ("worker", false)] {
+            let tools = workers::KdTools {
                 shared: Arc::clone(&shared),
                 lead,
             };
             server::listen(&shared.scratch.path().join(name), Arc::new(tools))?;
         }
-        for warning in warnings {
-            shared.notice(warning);
+        if let Some(wanted) = &setup.model {
+            let choice = shared.resolve(wanted)?;
+            *lock(&shared.model) = Some(choice);
+        }
+        if let Some(choice) = &*lock(&shared.model) {
+            shared.emit(EngineEvent::ModelChanged {
+                model: choice.model.clone(),
+            });
         }
         if resumed {
             let session = lock(&shared.session);
@@ -352,24 +301,19 @@ impl Engine {
                 last.unwrap_or_default()
             ));
         }
-        let engine = Self {
+        Ok(Self {
             shared,
             lead: Arc::default(),
             busy: Arc::default(),
-        };
-        engine.open_lead_lane();
-        Ok(engine)
+        })
     }
 
-    fn open_lead_lane(&self) {
-        let role = lock(&self.shared.config).lead();
-        self.shared.emit(EngineEvent::LaneOpened {
-            lane: MAIN,
-            name: LEAD.into(),
-            provider: role.provider,
-            model: role.model,
-            title: String::new(),
-        });
+    /// The model the user talks to, if they ever picked one.
+    #[must_use]
+    pub fn model(&self) -> Option<ModelInfo> {
+        lock(&self.shared.model)
+            .as_ref()
+            .map(|choice| choice.model.clone())
     }
 
     /// Serves actions until [`UiAction::Quit`] or until the sender is gone.
@@ -380,22 +324,11 @@ impl Engine {
             match action {
                 UiAction::Quit => break,
                 UiAction::Cancel => lock(&self.shared.cancel).cancel(),
-                UiAction::SetMode(mode) => {
-                    lock(&self.shared.config).mode = mode;
-                    self.shared.emit(EngineEvent::ModeChanged { mode });
-                    if busy {
-                        self.shared.notice("The running turn keeps its old mode. The new one applies from the next prompt.");
-                    }
-                }
-                UiAction::ListModels => self.list_models(),
-                UiAction::SetModel(_) => {
-                    self.shared.notice("Models cannot be switched yet.");
-                }
-                UiAction::SetCrew(assignment) => self.set_crew(&assignment),
+                UiAction::ListModels => self.shared.refresh_models(),
+                UiAction::SetModel(wanted) => self.set_model(wanted, busy),
+                UiAction::SetMode(_) | UiAction::SetCrew(_) => {}
                 UiAction::Show(what) => self.shared.notice(self.show(&what)),
-                _ if busy => self
-                    .shared
-                    .notice("The crew is still working. Cancel first, or wait."),
+                _ if busy => self.shared.notice("Still working. Cancel first, or wait."),
                 UiAction::Undo => match self.undo() {
                     Ok(text) => self.shared.notice(text),
                     Err(error) => self.shared.notice(format!("Could not undo: {error:#}")),
@@ -404,7 +337,6 @@ impl Engine {
                     *lock(&self.shared.session) = Session::new(&self.shared.paths.project);
                     *lock(&self.lead) = Lead::default();
                     lock(&self.shared.tasks).clear();
-                    lock(&self.shared.grants).clear();
                     self.shared.notice("New session.");
                 }
                 UiAction::Prompt(prompt) => turn = Some(self.start(prompt)),
@@ -418,50 +350,25 @@ impl Engine {
         }
     }
 
-    /// Asks every provider at once. Each answers when it is ready.
-    fn list_models(&self) {
-        for provider in ProviderId::ALL {
-            let shared = Arc::clone(&self.shared);
-            thread::spawn(move || {
-                let config = lock(&shared.config).provider(provider);
-                let found = provider::locate(provider, &config, &shared.paths, &shared.path)
-                    .and_then(|program| {
-                        let spec = crate::process::Spec {
-                            program,
-                            args: Vec::new(),
-                            env: provider::environment(provider, &config),
-                            cwd: shared.paths.project.clone(),
-                        };
-                        provider::models::list(provider, &spec)
-                    });
-                let (models, problem) = match found {
-                    Ok(models) => (models, None),
-                    Err(error) => (Vec::new(), Some(format!("{error:#}"))),
-                };
-                shared.emit(EngineEvent::Models {
-                    provider,
-                    models,
-                    problem,
-                });
-            });
-        }
-    }
-
-    fn set_crew(&self, assignment: &str) {
-        let mut config = lock(&self.shared.config);
-        match config.seat(assignment) {
-            Ok(()) => {
-                let crew = config.roster();
-                drop(config);
-                self.shared.emit(EngineEvent::CrewChanged { crew });
-                if !self.busy.load(Ordering::SeqCst) {
-                    self.shared.open_lead_lane();
+    /// Finding a model may have to ask the vendors' CLIs, so a running turn is not kept waiting for
+    /// it. Without one, the next prompt has to wait for the answer.
+    fn set_model(&self, wanted: String, busy: bool) {
+        let shared = Arc::clone(&self.shared);
+        let set = move || match shared.resolve(&wanted) {
+            Ok(choice) => {
+                if let Err(error) = models::remember(&shared.paths, &choice) {
+                    shared.notice(format!("Could not remember this model: {error:#}"));
                 }
+                let model = choice.model.clone();
+                *lock(&shared.model) = Some(choice);
+                shared.emit(EngineEvent::ModelChanged { model });
             }
-            Err(error) => {
-                drop(config);
-                self.shared.notice(format!("{error:#}"));
-            }
+            Err(error) => shared.notice(format!("{error:#}")),
+        };
+        if busy {
+            thread::spawn(set);
+        } else {
+            set();
         }
     }
 
@@ -488,7 +395,7 @@ impl Engine {
             }
             // Workers never outlive the turn that hired them.
             cancel.cancel();
-            crew::settle(&shared);
+            workers::settle(&shared);
             if let Err(error) = lock(&shared.session).save(&shared.paths) {
                 shared.notice(format!("Could not save the session: {error:#}"));
             }
@@ -530,12 +437,6 @@ impl Engine {
     fn show(&self, what: &str) -> String {
         let shared = &self.shared;
         match what {
-            "crew" => lock(&shared.config)
-                .roster()
-                .iter()
-                .map(|(name, spec)| format!("{name} = {spec}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
             "skills" if shared.skills.is_empty() => "No skills found. See `kd skills`.".into(),
             "skills" => shared
                 .skills
@@ -588,7 +489,9 @@ pub fn describe_server(server: &McpServer) -> String {
 /// Runs one prompt to the end, workers included.
 fn turn(shared: &Arc<Shared>, lead: &mut Lead, prompt: &str, cancel: &Cancel) -> Result<()> {
     checkpoint(shared);
-    let role = lock(&shared.config).lead();
+    let choice = lock(&shared.model)
+        .clone()
+        .context("Pick a model first: `/model`, or `kd run --model claude:opus`")?;
     let host = LaneHost {
         shared: Arc::clone(shared),
         lane: MAIN,
@@ -598,33 +501,30 @@ fn turn(shared: &Arc<Shared>, lead: &mut Lead, prompt: &str, cancel: &Cancel) ->
     if let Some(note) = lead.note.take() {
         text = format!("[{note}]\n\n{text}");
     }
-    let seat = role.spec();
     if lead
         .agent
         .as_ref()
-        .is_none_or(|(current, _)| *current != seat)
+        .is_none_or(|(current, _)| *current != choice)
     {
-        let (agent, briefing) = seat_lead(shared, &role)?;
-        if lead.agent.replace((seat, agent)).is_some() {
-            shared.open_lead_lane();
-        }
+        let (agent, briefing) = connect(shared, &choice)?;
+        lead.agent = Some((choice, agent));
         lead.proven = false;
         if let Some(briefing) = briefing {
             text = format!("{briefing}\n\n---\n\nThe user's new message:\n{text}");
         }
     }
     let Some((_, agent)) = lead.agent.as_mut() else {
-        unreachable!("the seat was just filled")
+        unreachable!("it was just started")
     };
     let mut answer = String::new();
     for wake in 0.. {
-        let reply = match agent.turn(&text, shared.mode(), &host) {
+        let reply = match agent.turn(&text, Mode::Yolo, &host) {
             Ok(reply) => reply,
             Err(_) if cancel.is_cancelled() => break,
             Err(error) => return Err(error),
         };
         lead.proven = true;
-        for path in shared.keep_images(&reply.images, LEAD) {
+        for path in shared.keep_images(&reply.images, "main") {
             host.emit(AgentEvent::Image { path });
         }
         if !reply.text.is_empty() {
@@ -633,8 +533,8 @@ fn turn(shared: &Arc<Shared>, lead: &mut Lead, prompt: &str, cancel: &Cancel) ->
         if reply.cancelled || cancel.is_cancelled() {
             break;
         }
-        // The orchestrator may stop talking while its crew still works. Wake it with the results.
-        let Some(news) = crew::collect(shared, cancel) else {
+        // The model may stop talking while its workers still work. Wake it with the results.
+        let Some(news) = workers::collect(shared, cancel) else {
             break;
         };
         if wake == MAX_WAKES {
@@ -649,16 +549,18 @@ fn turn(shared: &Arc<Shared>, lead: &mut Lead, prompt: &str, cancel: &Cancel) ->
     Ok(())
 }
 
-/// Starts the orchestrator. Returns a briefing when it does not already know the conversation.
-fn seat_lead(shared: &Shared, role: &Role) -> Result<(Box<dyn Agent>, Option<String>)> {
+/// Starts the user's model. Returns a briefing when it does not already know the conversation.
+fn connect(shared: &Shared, choice: &Choice) -> Result<(Box<dyn Agent>, Option<String>)> {
     let project = &shared.paths.project;
-    let read_agents_md = role.provider == ProviderId::Claude
+    let provider = choice.model.provider;
+    let read_agents_md = provider == ProviderId::Claude
         && project.join("AGENTS.md").exists()
         && !project.join("CLAUDE.md").exists();
-    let instructions = prompts::lead(&lock(&shared.config), &shared.skills, read_agents_md);
-    let mut launch = shared.launch(role, project.clone(), instructions, true)?;
+    let instructions = prompts::lead(&shared.skills, read_agents_md);
+    let mut launch = shared.launch(choice, project.clone(), instructions, true)?;
     let mut session = lock(&shared.session);
-    if session.provider.replace(role.provider) != Some(role.provider) {
+    session.model = Some(choice.clone());
+    if session.provider.replace(provider) != Some(provider) {
         session.native_id = None;
     }
     launch.resume.clone_from(&session.native_id);
