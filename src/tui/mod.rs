@@ -3,6 +3,7 @@
 mod command;
 mod composer;
 mod markdown;
+mod state;
 mod text;
 mod theme;
 
