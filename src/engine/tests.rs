@@ -670,3 +670,50 @@ fn nobody_home_means_no() {
     assert_eq!(host.ask(request), Decision::Deny);
     stage.close();
 }
+
+#[test]
+fn three_vendors_work_one_session_at_the_same_time() {
+    let image = r#"d="$HOME_DIR/home/.codex/generated_images/x-1"; mkdir -p "$d"; echo png > "$d/hero.png"
+i=0; while [ ! -e "$HOME_DIR/built" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done"#;
+    let stage = Stage::new(&claude(HOLD, "ok"), &codex(image, "drawn"), Mode::Ask, true);
+    // Antigravity answers in ACP. The artist finishes only after it built something.
+    script(
+        &stage.root.path().join("bin/agy"),
+        &format!(
+            r#"ok() {{ read -r line; printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$1" "$2"; }}
+ok 1 '{{"authMethods":[{{"id":"oauth-personal"}}]}}'
+ok 2 '{{}}'
+ok 3 '{{"sessionId":"a-1","configOptions":[{{"id":"model","category":"model","currentValue":"gemini-neon","options":[{{"value":"gemini-neon","name":"Neon"}}]}}]}}'
+id=4; read -r line
+while case "$line" in *'"session/prompt"'*) false ;; esac; do
+  printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"; id=$((id+1)); read -r line || exit 1
+done
+echo login > login.rs; touch '{home}/built'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"a-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"built"}}}}}}}}'
+printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+read -r end"#,
+            home = stage.root.path().display()
+        ),
+    );
+    stage.act(UiAction::SetCrew("tukang=antigravity:neon".into()));
+    stage.until(|event| matches!(event, EngineEvent::CrewChanged { .. }).then_some(()));
+    stage.prompt("a login page with a hero image");
+    let mut lead = stage.client("lead");
+    let (artist, builder) = (
+        delegate(&mut lead, "seniman"),
+        delegate(&mut lead, "tukang"),
+    );
+    let built = wait(&mut lead, json!({"task_ids": [builder]}))["tasks"][0].clone();
+    let drawn = wait(&mut lead, json!({"task_ids": [artist]}))["tasks"][0].clone();
+    assert_eq!(
+        (&built["status"], &built["report"]),
+        (&json!("done"), &json!("built")),
+        "{built}"
+    );
+    assert!(built["changes"].as_str().unwrap().contains("login.rs"));
+    assert_eq!(drawn["status"], "done", "{drawn}");
+    assert!(drawn["images"][0].as_str().unwrap().ends_with("hero.png"));
+    release(&stage);
+    assert_eq!(stage.finished(), None);
+    stage.close();
+}
