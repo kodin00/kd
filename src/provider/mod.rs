@@ -101,6 +101,14 @@ pub fn locate(
     })
 }
 
+/// What to tell a user whose provider has no sign-in.
+fn signed_out(id: ProviderId) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} is not signed in. Use `/login {id}`, or run `kd login {id}` in a shell",
+        id.label()
+    )
+}
+
 /// Environment for a provider's process.
 #[must_use]
 pub fn environment(id: ProviderId, config: &ProviderConfig) -> BTreeMap<String, Option<String>> {
