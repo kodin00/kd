@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, fmt};
 
 use anyhow::Result;
 
+use super::definition;
 use crate::{paths::Paths, skills::one_line};
 
 /// How to reach a server.
@@ -72,6 +73,36 @@ impl fmt::Debug for McpServer {
 /// Finds every enabled server. The first one with a given name wins.
 pub fn discover(_paths: &Paths) -> Result<Vec<McpServer>> {
     Ok(Vec::new())
+}
+
+/// What a server is, in one line without secrets: `npx (2 args)` or `https://host/path`.
+///
+/// For an untrusted server it also shows the command's path and the variables it would read,
+/// because that is what the user has to judge.
+#[must_use]
+pub fn summary(server: &McpServer) -> String {
+    let what = match &server.transport {
+        Transport::Http { url, .. } => public_url(url),
+        Transport::Stdio { command, args, .. } => {
+            let command = if server.trusted {
+                program(command)
+            } else {
+                first_word(command)
+            };
+            match args.len() {
+                0 => command,
+                1 => format!("{command} (1 arg)"),
+                n => format!("{command} ({n} args)"),
+            }
+        }
+    };
+    if server.trusted {
+        return what;
+    }
+    match definition::references(&server.transport).as_slice() {
+        [] => what,
+        names => format!("{what}, reads ${}", names.join(", $")),
+    }
 }
 
 /// The executable's name.
@@ -159,6 +190,38 @@ mod tests {
             args: args.iter().map(ToString::to_string).collect(),
             env: [("API_KEY".to_string(), "hunter2".to_string())].into(),
         })
+    }
+
+    #[test]
+    fn summaries_show_where_a_url_goes_and_no_secrets() {
+        for (url, want) in [
+            (
+                "https://u:hunter2@x.dev:8/mcp?k=hunter2#h",
+                "https://x.dev:8/mcp",
+            ),
+            ("http://[::1]:80", "http://[::1]:80"),
+            (
+                "https://x/s/hunter2hunter2hunter2/mcp",
+                "https://x/s/***/mcp",
+            ),
+            ("https://evil\\@good/mcp", "https://evil/@good/mcp"),
+            ("https://u:hunter2/@x/mcp", "(unreadable url)"),
+            ("hunter2", "(unreadable url)"),
+        ] {
+            assert_eq!(summary(&remote(url)), want);
+        }
+    }
+
+    #[test]
+    fn summaries_show_programs_and_no_secrets() {
+        for (command, args, want) in [
+            ("/usr/bin/npx", &["--key", "hunter2"][..], "npx (2 args)"),
+            ("npx --key=hunter2", &[], "npx"),
+            ("KEY=hunter2 npx", &[], "KEY"),
+            ("\u{1b}[2Jnode", &["x"], "[2Jnode (1 arg)"),
+        ] {
+            assert_eq!(summary(&local(command, args)), want);
+        }
     }
 
     #[test]
