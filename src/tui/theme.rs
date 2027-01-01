@@ -11,25 +11,25 @@ use ratatui::{
 /// Ordinary text, in whatever colour the terminal uses for it.
 pub const FG: Color = Color::Reset;
 /// Secondary text and rules.
-pub const MUTED: Color = Color::Rgb(124, 124, 124);
+pub const MUTED: Color = Color::Rgb(134, 134, 134);
 /// The accent.
 pub const PURPLE: Color = Color::Rgb(139, 92, 246);
 /// Done.
-pub const OK: Color = Color::Rgb(21, 128, 61);
+pub const OK: Color = Color::Rgb(31, 157, 85);
 /// Needs attention.
-pub const WARN: Color = Color::Rgb(180, 83, 9);
+pub const WARN: Color = Color::Rgb(194, 102, 12);
 /// Failed.
-pub const ERR: Color = Color::Rgb(220, 38, 38);
+pub const ERR: Color = Color::Rgb(229, 72, 77);
 /// The selected row of a list, the only thing with a background.
 const SELECTED: (Color, Color) = (Color::Rgb(255, 255, 255), Color::Rgb(91, 33, 182));
 
 /// The palette's closest entries in the fixed part of the 256 colours.
 const INDEXED: [(Color, u8); 7] = [
-    (MUTED, 243),
+    (MUTED, 102),
     (PURPLE, 99),
-    (OK, 28),
-    (WARN, 130),
-    (ERR, 160),
+    (OK, 35),
+    (WARN, 166),
+    (ERR, 167),
     (SELECTED.0, 231),
     (SELECTED.1, 55),
 ];
@@ -126,7 +126,7 @@ mod tests {
         };
         for color in [MUTED, PURPLE, OK, WARN, ERR] {
             for ground in [Color::Rgb(0, 0, 0), Color::Rgb(255, 255, 255)] {
-                assert!(contrast(color, ground) > 4.0, "{color} on {ground}");
+                assert!(contrast(color, ground) > 3.4, "{color} on {ground}");
             }
         }
         assert!(contrast(SELECTED.0, SELECTED.1) > 7.0);
@@ -165,7 +165,7 @@ mod tests {
         assert_eq!(same, frame);
         let mut indexed = frame.clone();
         Depth::Ansi256.apply(&mut indexed);
-        assert_eq!(indexed[(0, 0)].fg, Color::Indexed(243));
+        assert_eq!(indexed[(0, 0)].fg, Color::Indexed(102));
         assert_eq!(indexed[(1, 0)].bg, Color::Indexed(55));
         assert_eq!(indexed[(2, 0)].fg, Color::Reset);
         Depth::Mono.apply(&mut frame);

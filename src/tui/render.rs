@@ -264,8 +264,8 @@ fn popup(app: &App, choices: &[Choice], area: Rect, buf: &mut Buffer) {
 fn status(app: &App, area: Rect, buf: &mut Buffer) {
     let lane = app.focused();
     let (name, ink_name) = match lane.name.as_str() {
-        "" => ("No model", ink(MUTED)),
-        name => (name, ink(FG)),
+        "" => ("No model", ink(WARN)),
+        name => (name, bold(FG)),
     };
     let branch = app.branch.as_ref().map(|name| format!(" ⎇ {name}"));
     let share = |used: u64, window: u64| used as f64 / window as f64 * 100.0;
@@ -312,7 +312,7 @@ fn status(app: &App, area: Rect, buf: &mut Buffer) {
         .unwrap_or_else(|| layout(0));
     let left = Line::from(vec![
         Span::styled(name, ink_name),
-        Span::styled(place, ink(MUTED)),
+        Span::styled(place, ink(FG)),
     ]);
     let size = width(&facts).min(room) as u16;
     let inner = Rect::new(area.x + 1.min(area.width), area.y, room as u16, area.height);
