@@ -8,7 +8,14 @@ Claude plans. Gemini builds. GPT draws. Kiro reviews. Same session, one prompt, 
 curl -fsSL https://raw.githubusercontent.com/kodin00/kd/master/install.sh | sh
 ```
 
-Linux and macOS, x64 and arm64. The script never uses sudo. It checks the SHA-256 of a release, and builds from source when there is no release for your machine yet, which needs `git` and Rust or [mise](https://mise.jdx.dev).
+That downloads one ready-made binary, checks its SHA-256 and puts it in `~/.local/bin`. Nothing to compile, no sudo.
+
+| | x64 | arm64 |
+| --- | --- | --- |
+| **Linux** | yes | yes |
+| **macOS** | builds from source | yes (Apple silicon) |
+
+An Intel Mac has no ready-made binary yet. There the same script builds kd, which needs `git` and Rust or [mise](https://mise.jdx.dev). Set `KD_INSTALL_DIR` to install somewhere else.
 
 ## Start
 
