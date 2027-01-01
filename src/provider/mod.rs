@@ -10,6 +10,7 @@ pub mod claude;
 pub mod codex;
 pub mod models;
 pub mod policy;
+pub mod speed;
 
 use std::{collections::BTreeMap, path::PathBuf};
 
