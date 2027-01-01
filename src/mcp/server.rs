@@ -232,6 +232,7 @@ pub mod tests {
     }
 
     fn served() -> (tempfile::TempDir, std::path::PathBuf) {
+        crate::process::tests::survive_closed_pipes();
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("s");
         listen(&socket, Arc::new(Echo)).unwrap();
