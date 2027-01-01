@@ -339,8 +339,8 @@ mod tests {
 
     #[test]
     fn truncation_marks_the_cut() {
-        assert_eq!(truncate("kerjain", 7), "kerjain");
-        assert_eq!(truncate("kerjain", 4), "ker…");
+        assert_eq!(truncate("working", 7), "working");
+        assert_eq!(truncate("working", 4), "wor…");
         assert_eq!(truncate("日本語", 4), "日…");
         assert_eq!(truncate("x", 0), "");
     }
