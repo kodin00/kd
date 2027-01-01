@@ -84,3 +84,7 @@ run = "actionlint"
 [tasks.lint]
 description = "Every linter, in parallel"
 depends = ["lint:*"]
+
+[tasks.test]
+description = "Run the tests"
+run = "cargo test --locked"
