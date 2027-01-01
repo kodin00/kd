@@ -1,6 +1,6 @@
 //! Making untrusted text safe to draw, and folding it into lines.
 
-use std::ops::Range;
+use std::{ops::Range, time::Duration};
 
 use ratatui::{
     buffer::Buffer,
@@ -145,6 +145,27 @@ pub fn truncate(text: &str, max: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// `0:07`, `12:30` or `1:02:03`.
+#[must_use]
+pub fn clock(time: Duration) -> String {
+    let s = time.as_secs();
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// `950`, `12.3k` or `4.5M`.
+#[must_use]
+pub fn count(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..999_950 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
 }
 
 /// How [`wrap`] folds.
@@ -341,6 +362,19 @@ mod tests {
         assert_eq!(truncate("kerjain", 4), "ker…");
         assert_eq!(truncate("日本語", 4), "日…");
         assert_eq!(truncate("x", 0), "");
+    }
+
+    #[test]
+    fn times_and_counts_are_short() {
+        let secs = |s| clock(Duration::from_secs(s));
+        assert_eq!(
+            [secs(7), secs(750), secs(3723)],
+            ["0:07", "12:30", "1:02:03"]
+        );
+        assert_eq!(
+            [950, 12_345, 999_999, 4_500_000].map(count),
+            ["950", "12.3k", "1.0M", "4.5M"]
+        );
     }
 
     #[test]
