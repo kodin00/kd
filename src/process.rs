@@ -185,18 +185,18 @@ impl LineChild {
         let stdin = self.stdin.as_mut().context("the agent's input is closed")?;
         let mut line = message.to_string();
         line.push('\n');
-        stdin
+        let sent = stdin
             .write_all(line.as_bytes())
-            .and_then(|()| stdin.flush())
-            .context("the agent stopped listening")
+            .and_then(|()| stdin.flush());
+        // What the agent said before it went away explains more than a broken pipe.
+        sent.with_context(|| format!("the agent stopped listening. {}", self.stderr_tail()))
     }
 
     /// Writes raw text, then signals end of input.
     pub fn send_all(&mut self, text: &str) -> Result<()> {
         let mut stdin = self.stdin.take().context("the agent's input is closed")?;
-        stdin
-            .write_all(text.as_bytes())
-            .context("the agent stopped listening")
+        let sent = stdin.write_all(text.as_bytes());
+        sent.with_context(|| format!("the agent stopped listening. {}", self.stderr_tail()))
     }
 
     pub fn close_input(&mut self) {
@@ -286,7 +286,7 @@ fn is_executable(file: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use serde_json::json;
     use std::{fs, os::unix::fs::PermissionsExt};
@@ -311,7 +311,7 @@ mod tests {
     }
 
     /// The test harness, unlike a normal program, dies when it writes to a child that is gone.
-    pub(super) fn survive_closed_pipes() {
+    pub fn survive_closed_pipes() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             let seen = Arc::new(AtomicBool::new(false));
