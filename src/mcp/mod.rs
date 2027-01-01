@@ -2,3 +2,4 @@
 
 pub mod catalog;
 mod definition;
+mod trust;
