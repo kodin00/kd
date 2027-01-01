@@ -82,6 +82,23 @@ fn loose_dependencies(manifest: &Table) -> Vec<String> {
     loose
 }
 
+/// Tools in a mise config without an exact version, by name.
+fn loose_tools(config: &Table) -> Vec<String> {
+    let Some(tools) = config.get("tools").and_then(Value::as_table) else {
+        return Vec::new();
+    };
+    tools
+        .iter()
+        .filter(|(_, spec)| {
+            let version = spec
+                .as_str()
+                .or_else(|| spec.get("version").and_then(Value::as_str));
+            !version.is_some_and(is_exact)
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 #[test]
 fn cargo_dependencies_are_exact() {
     let manifests: Vec<_> = files(root())
@@ -153,4 +170,66 @@ fn cargo_lock_pins_checksums() {
         );
         assert!(package.get("checksum").is_some(), "{package}");
     }
+}
+
+#[test]
+fn mise_tools_are_exact_and_locked() {
+    let config = read_toml("mise.toml");
+    assert_eq!(loose_tools(&config), Vec::<String>::new());
+    assert!(is_exact(config["min_version"].as_str().unwrap()));
+
+    let lock = read_toml("mise.lock");
+    for (name, spec) in config["tools"].as_table().unwrap() {
+        let locked = lock["tools"]
+            .get(name)
+            .and_then(|entries| entries.get(0))
+            .unwrap_or_else(|| panic!("{name} is not in mise.lock, run `mise lock`"));
+        assert_eq!(
+            locked["version"], spec["version"],
+            "{name}, run `mise lock`"
+        );
+
+        // Downloads carry a checksum for every platform they are configured for.
+        let platforms = spec.get("platforms").and_then(Value::as_table);
+        for platform in platforms.into_iter().flat_map(Table::keys) {
+            let checksum = locked
+                .get(format!("platforms.{platform}"))
+                .and_then(|entry| entry.get("checksum"))
+                .and_then(Value::as_str);
+            assert!(
+                checksum.is_some_and(|sum| sum.starts_with("sha256:")),
+                "{name} has no checksum for {platform} in mise.lock"
+            );
+        }
+    }
+}
+
+#[test]
+fn loose_tools_are_found() {
+    let config: Table = r#"
+        [tools]
+        exact = "1.2.3"
+        table = { version = "1.2.3" }
+        floating = "latest"
+        major = "1"
+        prefix = { version = "prefix:1.2" }
+        several = ["1.2.3", "1.2.4"]
+        missing = { os = ["linux"] }
+    "#
+    .parse()
+    .unwrap();
+    let mut names = loose_tools(&config);
+    names.sort();
+    assert_eq!(names, ["floating", "major", "missing", "prefix", "several"]);
+}
+
+#[test]
+fn rust_is_the_same_everywhere() {
+    let mise = read_toml("mise.toml");
+    let version = mise["tools"]["rust"]["version"].clone();
+    assert_eq!(
+        read_toml("rust-toolchain.toml")["toolchain"]["channel"],
+        version
+    );
+    assert_eq!(read_toml("Cargo.toml")["package"]["rust-version"], version);
 }
