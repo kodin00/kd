@@ -25,18 +25,34 @@ const MAX_LINE: u64 = 64 * 1024 * 1024;
 const MAX_STDERR: usize = 16 * 1024;
 const TICK: Duration = Duration::from_millis(50);
 
-/// A flag that stops one agent.
+/// A flag that stops one agent, or a whole turn.
 #[derive(Debug, Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+pub struct Cancel {
+    own: Arc<AtomicBool>,
+    parent: Option<Arc<AtomicBool>>,
+}
 
 impl Cancel {
+    /// A flag that is also raised when this one is.
+    #[must_use]
+    pub fn child(&self) -> Self {
+        Self {
+            own: Arc::default(),
+            parent: Some(Arc::clone(&self.own)),
+        }
+    }
+
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.own.store(true, Ordering::SeqCst);
     }
 
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.own.load(Ordering::SeqCst)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.load(Ordering::SeqCst))
     }
 }
 
@@ -290,6 +306,16 @@ mod tests {
                 Next::Closed => panic!("closed: {}", child.stderr_tail()),
             }
         }
+    }
+
+    #[test]
+    fn a_child_flag_follows_its_parent_only() {
+        let turn = Cancel::default();
+        let (one, two) = (turn.child(), turn.child());
+        one.cancel();
+        assert!(one.is_cancelled() && !two.is_cancelled() && !turn.is_cancelled());
+        turn.cancel();
+        assert!(two.is_cancelled());
     }
 
     #[test]
