@@ -77,6 +77,24 @@ pub fn discover(paths: &Paths) -> Vec<Skill> {
     found.into_values().collect()
 }
 
+/// Looks a skill up by its exact name.
+#[must_use]
+pub fn find<'a>(skills: &'a [Skill], name: &str) -> Option<&'a Skill> {
+    skills.iter().find(|skill| skill.name == name)
+}
+
+/// The instructions of a skill, headed by its directory so that relative references resolve.
+pub fn load(skill: &Skill) -> Result<String> {
+    let text = read_capped(&skill.path, MAX_SKILL_BYTES)?
+        .with_context(|| format!("{} is gone", skill.path.display()))?;
+    let dir = skill.path.parent().unwrap_or(&skill.path);
+    Ok(format!(
+        "Base directory for this skill: {}\n\n{}",
+        dir.display(),
+        frontmatter::parse(&text).body.trim()
+    ))
+}
+
 fn roots(paths: &Paths) -> Vec<Root> {
     let gemini = paths.home.join(".gemini");
     let mut roots: Vec<Root> = PROJECT_DIRS
@@ -290,7 +308,8 @@ mod tests {
         );
         let skills = discover(&paths);
         assert_eq!(names(&skills), [("ship", "project")]);
-        assert_eq!(skills[0].description, "repo");
+        assert_eq!(find(&skills, "ship").unwrap().description, "repo");
+        assert_eq!(find(&skills, "Ship"), None);
     }
 
     #[test]
@@ -356,6 +375,25 @@ mod tests {
             [("fine", "project"), ("mine", "claude")]
         );
         assert!(!is_inside(Path::new("/nope"), &paths.project));
+    }
+
+    #[test]
+    fn load_names_the_directory_and_drops_the_header() {
+        let (_dir, paths) = sandbox();
+        put(&paths.config.join("skills"), "ship", &named("ship", "x"));
+        let skill = discover(&paths).remove(0);
+        let dir = paths.config.join("skills/ship");
+        assert_eq!(
+            load(&skill).unwrap(),
+            format!(
+                "Base directory for this skill: {}\n\nDo ship.",
+                dir.display()
+            )
+        );
+        fs::write(&skill.path, "x".repeat(1_000_001)).unwrap();
+        assert!(load(&skill).unwrap_err().to_string().contains("larger"));
+        fs::remove_dir_all(dir).unwrap();
+        assert!(load(&skill).unwrap_err().to_string().contains("gone"));
     }
 
     #[test]
