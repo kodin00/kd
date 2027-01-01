@@ -112,6 +112,10 @@ pub struct Lane {
     pub since: Instant,
     pub took: Option<Duration>,
     pub usage: Usage,
+    /// Tokens in its context, and how many fit when the provider says so.
+    pub context: Option<(u64, Option<u64>)>,
+    /// Tokens per second of its latest step.
+    pub speed: Option<f64>,
     pub entries: Vec<Entry>,
     pub scroll: Scroll,
 }
@@ -126,6 +130,8 @@ impl Lane {
             since: now,
             took: None,
             usage: Usage::default(),
+            context: None,
+            speed: None,
             entries: Vec::new(),
             scroll: Scroll::Follow,
         }
@@ -160,7 +166,9 @@ impl Lane {
 
     fn agent(&mut self, event: AgentEvent) {
         match event {
-            AgentEvent::Session { .. } | AgentEvent::Context { .. } | AgentEvent::Speed { .. } => {}
+            AgentEvent::Session { .. } => {}
+            AgentEvent::Context { used, window } => self.context = Some((used, window)),
+            AgentEvent::Speed { tokens_per_second } => self.speed = Some(tokens_per_second),
             AgentEvent::Model { name } => self.name = one_line(&name),
             AgentEvent::Usage { usage } => self.usage.add(usage),
             AgentEvent::Text { text } => match self.entries.last_mut() {
@@ -374,7 +382,10 @@ impl App {
             }
             EngineEvent::TurnFinished { error } => return self.finish(error, now),
             EngineEvent::ModelChanged { model } => {
-                self.main_mut().name = one_line(&model.name);
+                let lane = self.main_mut();
+                lane.name = one_line(&model.name);
+                // What the last model said about itself no longer holds.
+                (lane.context, lane.speed) = (None, None);
                 self.model = Some(model);
             }
             EngineEvent::Models { .. } => {}

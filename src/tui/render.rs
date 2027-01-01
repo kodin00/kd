@@ -10,7 +10,7 @@ use ratatui::{
     widgets::{Clear, Widget},
 };
 
-use crate::event::MAIN;
+use crate::event::{MAIN, Usage};
 
 use super::{
     agents,
@@ -244,37 +244,72 @@ fn popup(app: &App, composer: Rect, buf: &mut Buffer) {
     }
 }
 
-/// Model, usage and key hints. Hints go first when space runs out.
+/// Model and folder on the left, context, tokens and speed on the right. What was not reported
+/// is left out, and so is what does not fit, least important first.
 fn status(app: &App, area: Rect, buf: &mut Buffer) {
-    if area.height == 0 {
-        return;
-    }
     let lane = app.focused();
-    let mut facts = vec![lane.name.clone()];
-    let usage = lane.usage;
-    if usage.input_tokens + usage.output_tokens > 0 {
-        facts.push(format!(
-            "↑{} ↓{}",
-            count(usage.input_tokens),
-            count(usage.output_tokens)
-        ));
-    }
-    if let Some(cost) = usage.cost_usd {
-        facts.push(format!("${cost:.2}"));
-    }
+    let (name, ink_name) = match lane.name.as_str() {
+        "" => ("No model", ink(MUTED)),
+        name => (name, ink(FG)),
+    };
     let branch = app.branch.as_ref().map(|name| format!(" ⎇ {name}"));
-    facts.push(format!("{}{}", app.project, branch.unwrap_or_default()));
-    let line = Line::styled(format!("  {}", facts.join("  ")), ink(MUTED));
-    put(buf, area, area.x, area.y, &line);
-    let mut x = area.right();
-    for hint in ["/ commands", "Tab agents"] {
-        let size = width(hint) as u16 + 2;
-        if x < area.x + line.width() as u16 + size + 2 {
-            break;
+    let share = |used: u64, window: u64| used as f64 / window as f64 * 100.0;
+    let (context, short) = match lane.context {
+        None => (None, None),
+        Some((used, Some(window))) if window > 0 => {
+            let share = format!("ctx {:.0}%", share(used, window));
+            let full = format!("{share} ({}/{})", count(used), count(window));
+            (Some(full), Some(share))
         }
-        x -= size;
-        put(buf, area, x, area.y, &Line::styled(hint, ink(MUTED)));
-    }
+        Some((used, _)) => {
+            let text = format!("ctx {}", count(used));
+            (Some(text.clone()), Some(text))
+        }
+    };
+    let Usage {
+        input_tokens: input,
+        output_tokens: output,
+        ..
+    } = lane.usage;
+    let tokens = (input + output > 0).then(|| format!("↑{} ↓{}", count(input), count(output)));
+    let speed = lane.speed.map(|speed| format!("{speed:.0} tok/s"));
+
+    let room = usize::from(area.width.saturating_sub(2));
+    let layout = |level: usize| {
+        let place = match (&branch, level) {
+            (Some(branch), 2..) => format!("   {}{branch}", app.project),
+            _ => format!("   {}", app.project),
+        };
+        let facts = [
+            if level > 0 { &context } else { &short },
+            if level > 2 { &tokens } else { &None },
+            if level > 3 { &speed } else { &None },
+        ];
+        let facts: Vec<&str> = facts.into_iter().flatten().map(String::as_str).collect();
+        (place, facts.join("  "))
+    };
+    let fits =
+        |(place, facts): &(String, String)| width(name) + width(place) + width(facts) + 3 <= room;
+    let (place, facts) = (0..5)
+        .rev()
+        .map(layout)
+        .find(fits)
+        .unwrap_or_else(|| layout(0));
+    let left = Line::from(vec![
+        Span::styled(name, ink_name),
+        Span::styled(place, ink(MUTED)),
+    ]);
+    let size = width(&facts).min(room) as u16;
+    let inner = Rect::new(area.x + 1.min(area.width), area.y, room as u16, area.height);
+    let (x, gap) = (inner.right() - size, u16::from(size > 0));
+    let clip = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width.saturating_sub(size + gap),
+        inner.height,
+    );
+    put(buf, clip, clip.x, clip.y, &left);
+    put(buf, inner, x, inner.y, &Line::styled(facts, ink(MUTED)));
 }
 
 #[cfg(test)]
@@ -283,7 +318,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        event::{AgentEvent, Usage},
+        config::ProviderId,
+        event::{AgentEvent, EngineEvent},
         tui::{testing::*, theme::Depth},
     };
 
@@ -326,29 +362,82 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_status_line_has_the_essentials() {
-        let (mut app, now) = app();
+    fn status_line(app: &App, width: u16) -> String {
+        let text = screen(app, width, 20, Instant::now());
+        text.lines().last().unwrap().trim().to_string()
+    }
+
+    fn report(app: &mut App, lane: u32, window: Option<u64>, now: Instant) {
         let usage = Usage {
-            input_tokens: 12_000,
-            output_tokens: 340,
-            cached_tokens: 0,
-            cost_usd: Some(0.5),
+            input_tokens: 13_700,
+            output_tokens: 2_100,
+            ..Usage::default()
         };
-        agent(&mut app, 0, AgentEvent::Usage { usage }, now);
-        let text = screen(&app, 120, 30, now);
-        let status = text.lines().last().unwrap();
-        for part in [
-            "Claude Opus 5.6",
-            "↑12.0k ↓340",
-            "$0.50",
-            "shop",
-            "/ commands",
+        for event in [
+            AgentEvent::Usage { usage },
+            AgentEvent::Context {
+                used: 84_000,
+                window,
+            },
+            AgentEvent::Speed {
+                tokens_per_second: 62.4,
+            },
         ] {
-            assert!(status.contains(part), "{part}: {status}");
+            agent(app, lane, event, now);
         }
-        let text = screen(&app, 50, 20, now);
-        assert!(!text.lines().last().unwrap().contains("commands"));
+    }
+
+    #[test]
+    fn the_status_line_drops_the_least_important_first() {
+        let (mut app, now) = app();
+        assert_eq!(status_line(&app, 100), "Claude Opus 5.6   shop ⎇ master");
+        report(&mut app, 0, Some(200_000), now);
+        let left = "Claude Opus 5.6   shop";
+        for (width, place, facts) in [
+            (
+                100,
+                " ⎇ master",
+                "ctx 42% (84k/200k)  ↑13.7k ↓2.1k  62 tok/s",
+            ),
+            (72, " ⎇ master", "ctx 42% (84k/200k)  ↑13.7k ↓2.1k"),
+            (60, " ⎇ master", "ctx 42% (84k/200k)"),
+            (48, "", "ctx 42% (84k/200k)"),
+            (38, "", "ctx 42%"),
+        ] {
+            let line = status_line(&app, width);
+            assert!(line.starts_with(&format!("{left}{place}  ")), "{line}");
+            assert!(line.ends_with(&format!("  {facts}")), "{line}");
+        }
+        // Too narrow for everything: the context still shows.
+        assert!(status_line(&app, 24).ends_with(" ctx 42%"));
+    }
+
+    #[test]
+    fn the_status_line_follows_the_agent_on_screen() {
+        let (mut app, now) = app();
+        open(&mut app, 1, "Gemini 4 Neon", now);
+        report(&mut app, 1, None, now);
+        assert!(!status_line(&app, 100).contains("ctx"));
+        app.focus = 1;
+        let line = status_line(&app, 100);
+        assert!(line.starts_with("Gemini 4 Neon   shop"), "{line}");
+        assert!(line.contains("  ctx 84k  ↑13.7k"), "{line}");
+    }
+
+    #[test]
+    fn a_new_model_starts_without_numbers() {
+        let (mut app, now) = app();
+        report(&mut app, 0, Some(0), now);
+        assert!(status_line(&app, 100).contains("ctx 84k "));
+        let model = model(ProviderId::Codex, "sol", "GPT-6.2-Sol");
+        app.on_event(EngineEvent::ModelChanged { model }, now);
+        let line = status_line(&app, 100);
+        assert!(line.starts_with("GPT-6.2-Sol   shop"), "{line}");
+        assert!(!line.contains("ctx") && !line.contains("tok/s"), "{line}");
+        // The provider knows its own name best.
+        let name = "GPT-6.2-Sol (high)".into();
+        agent(&mut app, 0, AgentEvent::Model { name }, now);
+        assert!(status_line(&app, 100).starts_with("GPT-6.2-Sol (high)   shop"));
     }
 
     #[test]

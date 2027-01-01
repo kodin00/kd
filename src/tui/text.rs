@@ -146,9 +146,15 @@ pub fn clock(time: Duration) -> String {
 pub fn count(n: u64) -> String {
     match n {
         0..1_000 => n.to_string(),
-        1_000..999_950 => format!("{:.1}k", n as f64 / 1e3),
-        _ => format!("{:.1}M", n as f64 / 1e6),
+        1_000..999_950 => short(n as f64 / 1e3, "k"),
+        _ => short(n as f64 / 1e6, "M"),
     }
+}
+
+/// One decimal, unless it is a zero.
+fn short(n: f64, unit: &str) -> String {
+    let text = format!("{n:.1}");
+    format!("{}{unit}", text.strip_suffix(".0").unwrap_or(&text))
 }
 
 /// How [`wrap`] folds.
@@ -348,7 +354,7 @@ mod tests {
         );
         assert_eq!(
             [950, 12_345, 999_999, 4_500_000].map(count),
-            ["950", "12.3k", "1.0M", "4.5M"]
+            ["950", "12.3k", "1M", "4.5M"]
         );
     }
 
