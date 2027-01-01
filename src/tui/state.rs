@@ -17,8 +17,8 @@ use ratatui::{
 use crate::{
     config::{LEAD, Mode, ProviderId},
     event::{
-        AgentEvent, Decision, EngineEvent, LaneId, LaneStatus, MANDOR, PermissionRequest, UiAction,
-        Usage,
+        AgentEvent, Decision, EngineEvent, LaneId, LaneStatus, MANDOR, PermissionRequest, ToolKind,
+        UiAction, Usage,
     },
 };
 
@@ -278,6 +278,7 @@ pub struct Ask {
     pub provider: Option<ProviderId>,
     pub title: String,
     pub detail: String,
+    pub kind: ToolKind,
     reply: Sender<Decision>,
     /// Since when the user has been able to read it without touching a key.
     quiet_since: Option<Instant>,
@@ -656,6 +657,7 @@ impl App {
             provider: from.map(|lane| lane.provider),
             title: reveal(&request.title),
             detail: reveal(&request.detail),
+            kind: request.kind,
             reply,
             quiet_since: None,
             scroll: 0,
@@ -976,7 +978,7 @@ mod tests {
     use ratatui::crossterm::event::{MouseButton, MouseEvent};
 
     use super::*;
-    use crate::{event::ToolKind, tui::testing::*};
+    use crate::tui::testing::*;
 
     fn finish(error: Option<&str>) -> EngineEvent {
         EngineEvent::TurnFinished {

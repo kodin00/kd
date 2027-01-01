@@ -12,10 +12,11 @@ use ratatui::{
 
 use super::{
     board::outline,
-    state::{App, MIN_ASK, readable},
+    state::{App, Ask, MIN_ASK, readable},
     text::{Fold, put, truncate, wrap},
     theme::{Rgb, chip, glyph, ink},
 };
+use crate::event::ToolKind;
 
 /// Draws the front of the permission queue over everything else.
 pub fn draw(app: &App, area: Rect, buf: &mut Buffer, now: Instant) {
@@ -116,14 +117,18 @@ pub fn draw(app: &App, area: Rect, buf: &mut Buffer, now: Instant) {
         };
         put(buf, clip, x, rect.bottom() - 4, &Line::styled(more, strong));
     }
-    let keys = keys(app, &ask.title, inner, ask.ready(now));
+    let keys = keys(app, ask, inner, ask.ready(now));
     put(buf, clip, x, rect.bottom() - 2, &keys);
 }
 
-fn keys(app: &App, title: &str, room: usize, ready: bool) -> Line<'static> {
+fn keys(app: &App, ask: &Ask, room: usize, ready: bool) -> Line<'static> {
     let theme = &app.theme;
-    // The session answer covers every later call of that tool, so the label says so.
-    let always = format!("every \"{}\" this session", truncate(title, 18));
+    // Says exactly what the engine will stop asking about.
+    let always = match ask.kind {
+        ToolKind::Execute => "this exact command, all session".to_string(),
+        ToolKind::Edit => "every edit in this project".to_string(),
+        _ => format!("every \"{}\" this session", truncate(&ask.title, 18)),
+    };
     let labels = if room >= 32 + always.len() {
         ["allow once", &always, "deny"]
     } else if room >= 48 {
@@ -172,7 +177,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        event::{Decision, EngineEvent, LaneId, PermissionRequest, ToolKind},
+        event::{Decision, EngineEvent, LaneId, PermissionRequest},
         tui::testing::*,
     };
 
@@ -207,7 +212,7 @@ mod tests {
             "Run command",
             "rm -rf /<U+001B>[2K<U+000D>ls",
             "y  allow once",
-            "a  every \"Run command\" this session",
+            "a  this exact command, all session",
             "n  deny",
         ] {
             assert!(text.contains(part), "{part}\n{text}");
