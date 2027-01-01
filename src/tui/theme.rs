@@ -8,13 +8,18 @@ use ratatui::{
 
 use crate::config::{Mode, ProviderId};
 
+pub const BLACK: Color = Color::Rgb(0, 0, 0);
 pub const FG: Color = Color::Rgb(237, 237, 237);
 /// Secondary text.
 pub const MUTED: Color = Color::Rgb(154, 154, 154);
 /// Rules and gutters.
 pub const RULE: Color = Color::Rgb(64, 64, 64);
-/// The accent where it is text, light enough to read on black.
+/// Borders, chips and the selection.
+pub const PURPLE: Color = Color::Rgb(91, 33, 182);
+/// The same accent where it is text, light enough to read on black.
 pub const LILAC: Color = Color::Rgb(139, 92, 246);
+/// Needs attention.
+pub const WARN: Color = Color::Rgb(245, 158, 11);
 
 /// One truecolor value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +298,12 @@ pub fn ink(color: impl Into<Color>) -> Style {
 #[must_use]
 pub const fn bold(color: Color) -> Style {
     Style::new().fg(color).add_modifier(Modifier::BOLD)
+}
+
+/// White on purple: chips and whatever is selected.
+#[must_use]
+pub const fn selected() -> Style {
+    bold(FG).bg(PURPLE)
 }
 
 /// A solid chip: dark text on a colour.

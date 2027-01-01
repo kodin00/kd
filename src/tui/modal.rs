@@ -5,16 +5,14 @@ use std::time::Instant;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Clear, Widget},
+    widgets::{Block, BorderType, Clear, Widget},
 };
 
 use super::{
-    board::outline,
     state::{App, Ask, MIN_ASK, readable},
     text::{Fold, put, truncate, wrap},
-    theme::{Rgb, chip, glyph, ink},
+    theme::{BLACK, FG, MUTED, PURPLE, RULE, WARN, bold, ink, selected},
 };
 use crate::event::ToolKind;
 
@@ -23,14 +21,12 @@ pub fn draw(app: &App, area: Rect, buf: &mut Buffer, now: Instant) {
     let Some(ask) = app.asks.front() else {
         return;
     };
-    let theme = &app.theme;
     if !readable(area) {
-        let style = chip(theme, theme.warn);
         Clear.render(area, buf);
-        buf.set_style(area, style);
+        buf.set_style(area, bold(WARN).bg(BLACK));
         let text = "Permission needed. Make the window bigger to read it, or Ctrl+C to stop.";
         let lines = wrap(
-            &[Span::styled(text, style)],
+            &[Span::styled(text, bold(WARN))],
             area.width.into(),
             &[],
             &[],
@@ -41,16 +37,14 @@ pub fn draw(app: &App, area: Rect, buf: &mut Buffer, now: Instant) {
         }
         return;
     }
-    dim(buf, area, app);
 
     let w = (area.width - 4).clamp(MIN_ASK.0 - 2, 88);
     let inner = usize::from(w) - 4;
-    let strong = ink(theme.warn).add_modifier(Modifier::BOLD);
-    let title = Span::styled(ask.title.clone(), strong);
+    let title = Span::styled(ask.title.clone(), bold(FG));
     let mut body = wrap(&[title], inner, &[], &[], Fold::Anywhere);
-    let bar = [Span::styled("▎ ", ink(theme.warn.mix(theme.bg, 0.4)))];
+    let bar = [Span::styled("│ ", ink(RULE))];
     for raw in ask.detail.split('\n') {
-        let text = Span::styled(raw.to_string(), ink(theme.fg));
+        let text = Span::styled(raw.to_string(), ink(FG));
         body.extend(wrap(&[text], inner, &bar, &bar, Fold::Anywhere));
     }
 
@@ -72,57 +66,40 @@ pub fn draw(app: &App, area: Rect, buf: &mut Buffer, now: Instant) {
     view.modal_max = max;
     app.view.set(view);
 
+    let heading = match app.asks.len() {
+        1 => " permission ".to_string(),
+        n => format!(" permission 1 of {n} "),
+    };
     Clear.render(rect, buf);
-    buf.set_style(
-        rect,
-        Style::new().fg(theme.fg.into()).bg(theme.raised.into()),
-    );
-    let beat = app.clock(now).as_secs_f32() * 0.4;
-    outline(buf, rect, |at| {
-        theme
-            .warn
-            .mix(theme.sweep[0], ((at * 2.0 - beat).sin() + 1.0) / 2.0)
-    });
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(ink(PURPLE))
+        .title(Span::styled(heading, selected()))
+        .style(ink(FG).bg(BLACK))
+        .render(rect, buf);
     let x = rect.x + 2;
     let clip = Rect::new(x, rect.y, w - 4, h);
-    let heading = match app.asks.len() {
-        1 => " PERMISSION ".to_string(),
-        n => format!(" PERMISSION 1 of {n} "),
-    };
-    put(
-        buf,
-        clip,
-        x,
-        rect.y,
-        &Line::styled(heading, chip(theme, theme.warn)),
-    );
-    let color = ask.provider.map_or(theme.fg, |id| theme.provider(id));
     let who = Line::from(vec![
-        Span::styled(format!("{} ", ask.provider.map_or("?", glyph)), ink(color)),
-        Span::styled(
-            truncate(&ask.role, 20),
-            ink(color).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" wants to use", ink(theme.muted)),
+        Span::styled(truncate(&ask.role, 20), bold(WARN)),
+        Span::styled(" wants to use", ink(MUTED)),
     ]);
     put(buf, clip, x, rect.y + 1, &who);
     for (y, line) in (rect.y + 2..).zip(body.iter().skip(top).take(rows)) {
         put(buf, clip, x, y, line);
     }
-    let below = max - top;
     if max > 0 {
-        let more = match below {
+        let more = match max - top {
             0 => format!("↑ {top} more above, Up to read"),
-            _ => format!("↓ {below} more below, Down to read"),
+            below => format!("↓ {below} more below, Down to read"),
         };
-        put(buf, clip, x, rect.bottom() - 4, &Line::styled(more, strong));
+        let more = Line::styled(more, bold(WARN));
+        put(buf, clip, x, rect.bottom() - 4, &more);
     }
-    let keys = keys(app, ask, inner, ask.ready(now));
+    let keys = keys(ask, inner, ask.ready(now));
     put(buf, clip, x, rect.bottom() - 2, &keys);
 }
 
-fn keys(app: &App, ask: &Ask, room: usize, ready: bool) -> Line<'static> {
-    let theme = &app.theme;
+fn keys(ask: &Ask, room: usize, ready: bool) -> Line<'static> {
     // Says exactly what the engine will stop asking about.
     let always = match ask.kind {
         ToolKind::Execute => "this exact command, all session".to_string(),
@@ -136,37 +113,22 @@ fn keys(app: &App, ask: &Ask, room: usize, ready: bool) -> Line<'static> {
     } else {
         ["once", "session", "deny"]
     };
-    let colors = [theme.ok, theme.warn, theme.err];
+    let (key_style, text_style) = if ready {
+        (selected(), ink(FG))
+    } else {
+        (ink(MUTED), ink(MUTED))
+    };
     let mut spans = Vec::new();
-    for ((key, label), color) in ["y", "a", "n"].iter().zip(labels).zip(colors) {
-        let (key_style, text) = if ready {
-            (chip(theme, color), theme.fg)
-        } else {
-            (ink(theme.muted), theme.muted)
-        };
+    for (key, label) in ["y", "a", "n"].iter().zip(labels) {
         let (key, label) = if room >= 48 {
             (format!(" {key} "), format!(" {label}  "))
         } else {
             ((*key).to_string(), format!(" {label} "))
         };
         spans.push(Span::styled(key, key_style));
-        spans.push(Span::styled(label, ink(text)));
+        spans.push(Span::styled(label, text_style));
     }
     Line::from(spans)
-}
-
-/// Turns the lights down behind the prompt.
-fn dim(buf: &mut Buffer, area: Rect, app: &App) {
-    let down = |color: Color| match color {
-        Color::Rgb(r, g, b) => Rgb(r, g, b).mix(app.theme.bg, 0.6).into(),
-        other => other,
-    };
-    for at in area.intersection(buf.area).positions() {
-        if let Some(cell) = buf.cell_mut(at) {
-            cell.fg = down(cell.fg);
-            cell.bg = down(cell.bg);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -207,8 +169,8 @@ mod tests {
         let _b = ask(&mut app, 7, "x", now);
         let text = screen(&app, 120, 30, now);
         for part in [
-            "PERMISSION 1 of 2",
-            "▲ tukang wants to use",
+            "permission 1 of 2",
+            "tukang wants to use",
             "Run command",
             "rm -rf /<U+001B>[2K<U+000D>ls",
             "y  allow once",
@@ -218,7 +180,20 @@ mod tests {
             assert!(text.contains(part), "{part}\n{text}");
         }
         app.asks.pop_front();
-        assert!(screen(&app, 120, 30, now).contains("? lane 7 wants"));
+        assert!(screen(&app, 120, 30, now).contains("lane 7 wants"));
+    }
+
+    #[test]
+    fn the_session_key_says_what_it_covers() {
+        let (mut app, now) = app();
+        let _a = ask(&mut app, 0, "x", now);
+        for (kind, label) in [
+            (ToolKind::Edit, "every edit in this project"),
+            (ToolKind::Other, "every \"Run command\" this session"),
+        ] {
+            app.asks[0].kind = kind;
+            assert!(screen(&app, 120, 30, now).contains(label));
+        }
     }
 
     #[test]
@@ -245,7 +220,7 @@ mod tests {
             buffer
                 .content
                 .iter()
-                .any(|cell| cell.symbol() == "y" && cell.bg == app.theme.ok.into())
+                .any(|cell| cell.symbol() == "y" && cell.bg == PURPLE)
         };
         assert!(!lit(&app, now + secs(9)));
         app.presented(Rect::new(0, 0, 80, 24), now);

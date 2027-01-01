@@ -275,7 +275,6 @@ pub fn parse_spec(spec: &str) -> Option<(ProviderId, Option<String>)> {
 pub struct Ask {
     pub lane: LaneId,
     pub role: String,
-    pub provider: Option<ProviderId>,
     pub title: String,
     pub detail: String,
     pub kind: ToolKind,
@@ -654,7 +653,6 @@ impl App {
         self.asks.push_back(Ask {
             lane,
             role: from.map_or_else(|| format!("lane {lane}"), |lane| lane.role.clone()),
-            provider: from.map(|lane| lane.provider),
             title: reveal(&request.title),
             detail: reveal(&request.detail),
             kind: request.kind,
