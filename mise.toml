@@ -94,3 +94,7 @@ run = "cargo test --locked"
 [tasks.coverage]
 description = "Run the tests, at least 90% of lines covered"
 run = '''cargo llvm-cov --locked --fail-under-lines 90 --ignore-filename-regex '(^|/)(src/main\.rs|src/tui/terminal\.rs|examples/.*)$' '''
+
+[tasks.audit]
+description = "Advisories, licences and crate sources"
+run = "cargo deny --locked check"
