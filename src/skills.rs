@@ -23,6 +23,8 @@ const MAX_ENTRIES: usize = 2_000;
 /// `root/skill` and `root/group/skill`.
 const MAX_DEPTH: usize = 2;
 const MAX_NAME_CHARS: usize = 128;
+const INDEX_CHARS: usize = 200;
+
 /// Where the supported harnesses look inside a repository.
 const PROJECT_DIRS: [&str; 7] = [
     ".kd/skills",
@@ -93,6 +95,31 @@ pub fn load(skill: &Skill) -> Result<String> {
         dir.display(),
         frontmatter::parse(&text).body.trim()
     ))
+}
+
+/// The list a model picks from. Skills only the user may start are left out.
+#[must_use]
+pub fn index(skills: &[Skill]) -> String {
+    skills
+        .iter()
+        .filter(|skill| !skill.manual)
+        .map(index_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn index_line(skill: &Skill) -> String {
+    let description = one_line(&skill.description);
+    if description.is_empty() {
+        return format!("- {}", skill.name);
+    }
+    let short: String = description.chars().take(INDEX_CHARS).collect();
+    let more = if short.len() < description.len() {
+        "…"
+    } else {
+        ""
+    };
+    format!("- {}: {short}{more}", skill.name)
 }
 
 fn roots(paths: &Paths) -> Vec<Root> {
@@ -394,6 +421,27 @@ mod tests {
         assert!(load(&skill).unwrap_err().to_string().contains("larger"));
         fs::remove_dir_all(dir).unwrap();
         assert!(load(&skill).unwrap_err().to_string().contains("gone"));
+    }
+
+    #[test]
+    fn index_is_compact_and_skips_manual_skills() {
+        let skill = |name: &str, description: String, manual| Skill {
+            name: name.into(),
+            description,
+            path: PathBuf::new(),
+            source: "kd".into(),
+            manual,
+        };
+        let skills = [
+            skill("a", "one\n  line".into(), false),
+            skill("b", String::new(), false),
+            skill("c", "é".repeat(201), false),
+            skill("d", "deploys".into(), true),
+        ];
+        assert_eq!(
+            index(&skills),
+            format!("- a: one line\n- b\n- c: {}…", "é".repeat(200))
+        );
     }
 
     #[test]
