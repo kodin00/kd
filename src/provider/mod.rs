@@ -4,6 +4,7 @@
 //! unmodified CLI, which keeps its login to itself, and translates its protocol to
 //! [`AgentEvent`]s. This is the approach T3 Code takes.
 
+pub mod acp;
 pub mod auth;
 pub mod claude;
 pub mod codex;
@@ -63,6 +64,16 @@ pub struct Launch {
     pub scratch: PathBuf,
     /// Where Codex keeps its state, to pick up generated images.
     pub codex_home: PathBuf,
+}
+
+/// Starts the driver for a provider.
+#[must_use]
+pub fn connect(launch: Launch) -> Box<dyn Agent> {
+    match launch.provider {
+        ProviderId::Claude => Box::new(claude::Claude::new(launch)),
+        ProviderId::Antigravity | ProviderId::Kiro => Box::new(acp::Acp::new(launch)),
+        ProviderId::Codex => Box::new(codex::Codex::new(launch)),
+    }
 }
 
 /// Finds a provider's executable.
@@ -274,5 +285,13 @@ mod tests {
         );
         testing::script(&paths.home.join(".local/bin/kiro-cli"), "");
         assert!(locate(ProviderId::Kiro, &config, &paths, "").is_ok());
+    }
+
+    #[test]
+    fn every_provider_connects() {
+        let dir = tempfile::tempdir().unwrap();
+        for id in ProviderId::ALL {
+            drop(connect(testing::launch(id, dir.path(), "exit 0")));
+        }
     }
 }
