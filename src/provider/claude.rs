@@ -25,6 +25,8 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 pub struct Claude {
     launch: Launch,
     session: Option<String>,
+    /// What that session has cost up to the last turn.
+    spent: f64,
 }
 
 impl Claude {
@@ -32,6 +34,7 @@ impl Claude {
     pub fn new(launch: Launch) -> Self {
         Self {
             session: launch.resume.clone(),
+            spent: launch.spent,
             launch,
         }
     }
@@ -92,9 +95,10 @@ impl Claude {
             .map(|server| (server.name.clone(), definition(server)))
             .collect();
         if let Some(socket) = &self.launch.socket {
+            // Otherwise the crew hides behind a tool search, and the first call goes wrong.
             servers.insert(
                 "kd".into(),
-                json!({"type": "stdio", "command": self.launch.kd, "args": ["bridge", socket]}),
+                json!({"type": "stdio", "command": self.launch.kd, "args": ["bridge", socket], "alwaysLoad": true}),
             );
         }
         if servers.is_empty() {
@@ -137,6 +141,7 @@ impl Agent for Claude {
             host,
             streamed: false,
             spoke: false,
+            spent: &mut self.spent,
             tools: HashSet::new(),
         }
         .run(&mut child, &mut self.session);
@@ -152,6 +157,7 @@ struct Turn<'a> {
     streamed: bool,
     /// Any reply text reached the user this turn.
     spoke: bool,
+    spent: &'a mut f64,
     tools: HashSet<String>,
 }
 
@@ -192,6 +198,9 @@ impl Turn<'_> {
             match message["type"].as_str() {
                 Some("system") if message["subtype"] == "init" => {
                     if let Some(id) = message["session_id"].as_str() {
+                        if session.as_deref() != Some(id) {
+                            *self.spent = 0.0;
+                        }
                         *session = Some(id.to_string());
                         self.host.emit(AgentEvent::Session {
                             native_id: id.to_string(),
@@ -342,14 +351,23 @@ impl Turn<'_> {
         }
     }
 
-    fn finish(&self, message: &Value, interrupted: bool) -> Result<Reply> {
+    fn finish(&mut self, message: &Value, interrupted: bool) -> Result<Reply> {
         let count = |key: &str| message["usage"][key].as_u64().unwrap_or(0);
+        // The price is the one counter that runs on across turns and resumes.
+        let cost_usd = message["total_cost_usd"].as_f64().map(|total| {
+            let before = std::mem::replace(self.spent, total);
+            if total >= before {
+                total - before
+            } else {
+                total
+            }
+        });
         self.host.emit(AgentEvent::Usage {
             usage: Usage {
                 input_tokens: count("input_tokens") + count("cache_creation_input_tokens"),
                 cached_tokens: count("cache_read_input_tokens"),
                 output_tokens: count("output_tokens"),
-                cost_usd: message["total_cost_usd"].as_f64(),
+                cost_usd,
             },
         });
         let text = message["result"].as_str().unwrap_or_default().to_string();

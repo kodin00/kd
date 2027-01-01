@@ -133,6 +133,7 @@ impl Shared {
             project: self.paths.project.clone(),
             instructions,
             resume: None,
+            spent: 0.0,
             // The provider loads its own servers. Untrusted ones are never started.
             mcp: self
                 .mcp
@@ -193,9 +194,16 @@ impl Host for LaneHost {
                 let mut total = Usage::from(session.usage);
                 total.add(*usage);
                 session.usage = total.into();
+                if self.lane == MANDOR {
+                    session.native_cost += usage.cost_usd.unwrap_or(0.0);
+                }
             }
             AgentEvent::Session { native_id } if self.lane == MANDOR => {
-                lock(&self.shared.session).native_id = Some(native_id.clone());
+                let mut session = lock(&self.shared.session);
+                if session.native_id.as_ref() != Some(native_id) {
+                    session.native_id = Some(native_id.clone());
+                    session.native_cost = 0.0;
+                }
             }
             _ => {}
         }
@@ -620,6 +628,7 @@ fn seat_lead(shared: &Shared, role: &Role) -> Result<(Box<dyn Agent>, Option<Str
         session.native_id = None;
     }
     launch.resume.clone_from(&session.native_id);
+    launch.spent = session.native_cost;
     let briefing = if launch.resume.is_none() {
         session.briefing()
     } else {

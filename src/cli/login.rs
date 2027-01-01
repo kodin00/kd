@@ -84,6 +84,7 @@ impl App<'_> {
             effort: None,
             instructions: String::new(),
             resume: None,
+            spent: 0.0,
             mcp: Vec::new(),
             socket: None,
             project: self.paths.project.clone(),

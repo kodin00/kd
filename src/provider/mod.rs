@@ -54,6 +54,8 @@ pub struct Launch {
     pub instructions: String,
     /// The provider's own session id to continue.
     pub resume: Option<String>,
+    /// What the session to continue has cost already.
+    pub spent: f64,
     /// Servers from other harnesses. The provider loads its own by itself.
     pub mcp: Vec<McpServer>,
     /// Socket of kd's own MCP server.
@@ -236,6 +238,7 @@ pub mod testing {
             effort: None,
             instructions: String::new(),
             resume: None,
+            spent: 0.0,
             mcp: Vec::new(),
             socket: None,
             project,

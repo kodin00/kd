@@ -34,6 +34,9 @@ pub struct Session {
     /// Who holds the conversation, and under which id.
     pub provider: Option<ProviderId>,
     pub native_id: Option<String>,
+    /// What that conversation has cost so far. Claude Code reports running totals.
+    #[serde(default)]
+    pub native_cost: f64,
     pub usage: SavedUsage,
     /// The most recent exchanges, shortened.
     pub history: Vec<Exchange>,
@@ -84,6 +87,7 @@ impl Session {
             title: String::new(),
             provider: None,
             native_id: None,
+            native_cost: 0.0,
             usage: SavedUsage::default(),
             history: Vec::new(),
             checkpoints: Vec::new(),

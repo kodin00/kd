@@ -18,7 +18,8 @@ fn claude(body: &str, text: &str) -> String {
         r#"echo "$@" >> "$HOME_DIR/claude-args"; read -r prompt; printf '%s\n' "$prompt" >> "$HOME_DIR/claude-prompts"
 echo '{{"type":"system","subtype":"init","session_id":"c-1","model":"opus"}}'
 {body}
-echo '{{"type":"result","is_error":false,"result":"{text}","usage":{{"input_tokens":1,"output_tokens":2}},"total_cost_usd":0.25}}'"#
+total=$(awk 'END{{print NR * 0.25}}' "$HOME_DIR/claude-prompts")
+echo '{{"type":"result","is_error":false,"result":"{text}","usage":{{"input_tokens":1,"output_tokens":2}},"total_cost_usd":'"$total"'}}'"#
     )
 }
 
@@ -165,15 +166,7 @@ fn a_prompt_runs_resumes_and_is_remembered() {
         stage.prompt(prompt);
         assert_eq!(stage.finished(), None);
     }
-    assert!(
-        stage
-            .read("claude-args")
-            .lines()
-            .nth(1)
-            .unwrap()
-            .contains("--resume c-1")
-            || stage.read("claude-args").contains("--resume c-1")
-    );
+    assert_eq!(stage.read("claude-args").matches("--resume c-1").count(), 1);
     stage.act(UiAction::Show("usage".into()));
     assert!(stage.notice("input").contains("$0.5000"));
     let root = stage.close();
@@ -186,6 +179,15 @@ fn a_prompt_runs_resumes_and_is_remembered() {
         ),
         ("first", 2, Some("c-1"))
     );
+    // A new kd does not count the old turns again.
+    let stage = Stage::in_root(root, &claude("", "beres"), "", Mode::Ask, true, Some(saved));
+    stage.prompt("again");
+    stage.finished();
+    assert_eq!(stage.read("claude-args").matches("--resume c-1").count(), 2);
+    stage.act(UiAction::Show("usage".into()));
+    stage.notice("$0.7500");
+    let root = stage.close();
+    let saved = Session::find(&Paths::sandbox(root.path()), None).unwrap();
     // A later kd continues it, with another provider in the seat: that one gets a briefing.
     let stage = Stage::in_root(
         root,
