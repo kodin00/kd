@@ -99,6 +99,14 @@ run = '''cargo llvm-cov --locked --fail-under-lines 90 --ignore-filename-regex '
 description = "Advisories, licences and crate sources"
 run = "cargo deny --locked check"
 
+[tasks.commits]
+description = "Check this branch's commit messages"
+run = "scripts/check-commits.sh"
+
 [tasks.build]
 description = "Release build"
 run = "cargo build --release --locked"
+
+[tasks.install-hooks]
+description = "Use the hooks in .githooks"
+run = "git config core.hooksPath .githooks"
