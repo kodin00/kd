@@ -34,6 +34,21 @@ pub fn full_name(id: ProviderId, model: &str) -> String {
     format!("{name}{long}")
 }
 
+/// The name to show for a listed model. Providers often leave their own name out of it, or repeat
+/// the id.
+pub(super) fn name_of(id: ProviderId, model: &str, given: &str) -> String {
+    let full = full_name(id, model);
+    let vendor = full.split([' ', '-']).next().unwrap_or_default();
+    let complete = given
+        .get(..vendor.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(vendor));
+    if given.is_empty() || given == model || (full != model && !complete) {
+        full
+    } else {
+        given.to_string()
+    }
+}
+
 /// `["claude", "haiku", "4", "5", "20251001"]` as `Claude Haiku 4.5`.
 fn words(parts: &[&str]) -> String {
     let number = |part: &str| part.chars().all(|c| c.is_ascii_digit() || c == '.');
@@ -75,6 +90,32 @@ mod tests {
         for id in ProviderId::ALL {
             let error = list(id, &launch(id, dir.path(), "exit 1").spec).unwrap_err();
             assert!(error.to_string().contains(id.label()), "{error}");
+        }
+    }
+
+    #[test]
+    fn listed_names_get_their_vendor() {
+        use ProviderId::{Antigravity, Claude, Codex, Kiro};
+        for (provider, id, given, name) in [
+            (Claude, "claude-opus-5-6", "Opus 5.6", "Claude Opus 5.6"),
+            (Codex, "gpt-6.2-sol", "GPT-6.2-Sol", "GPT-6.2-Sol"),
+            (Antigravity, "gemini-4-neon", "Neon", "Gemini 4 Neon"),
+            (
+                Antigravity,
+                "gemini-4-neon-high",
+                "Gemini 4 Neon (High)",
+                "Gemini 4 Neon (High)",
+            ),
+            (
+                Kiro,
+                "claude-opus-5.5",
+                "claude-opus-5.5",
+                "Claude Opus 5.5",
+            ),
+            (Kiro, "kimi-k3", "Kimi K3", "Kimi K3"),
+            (Kiro, "kimi-k3", "", "kimi-k3"),
+        ] {
+            assert_eq!(name_of(provider, id, given), name);
         }
     }
 
