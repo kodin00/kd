@@ -1,11 +1,25 @@
 //! MCP servers configured in other harnesses.
 
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    fmt,
+    path::Path,
+};
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow};
+use serde_json::Value;
 
-use super::definition;
-use crate::{paths::Paths, skills::one_line};
+use super::definition::{self, Env};
+use crate::{
+    paths::Paths,
+    skills::{one_line, read_capped},
+};
+
+/// `~/.claude.json` also holds history and grows large.
+const MAX_USER_BYTES: u64 = 64_000_000;
+const CODEX: &str = "codex";
+/// kd serves its own tools under this name.
+const RESERVED: &str = "kd";
 
 /// How to reach a server.
 #[derive(Clone, PartialEq, Eq)]
@@ -70,9 +84,38 @@ impl fmt::Debug for McpServer {
     }
 }
 
-/// Finds every enabled server. The first one with a given name wins.
-pub fn discover(_paths: &Paths) -> Result<Vec<McpServer>> {
-    Ok(Vec::new())
+/// An entry as some config file wrote it.
+struct Definition {
+    name: String,
+    source: &'static str,
+    raw: Value,
+}
+
+/// Finds every enabled server, sorted by name, plus warnings about what could not be used.
+///
+/// The first one with a given name wins.
+#[must_use]
+pub fn discover(paths: &Paths) -> (Vec<McpServer>, Vec<String>) {
+    discover_with(paths, &|name| std::env::var(name).ok())
+}
+
+/// [`discover`] with an injected environment.
+#[must_use]
+pub fn discover_with(
+    paths: &Paths,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> (Vec<McpServer>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut servers = BTreeMap::new();
+    for found in user_definitions(paths, &mut warnings) {
+        if let Entry::Vacant(slot) = servers.entry(found.name.clone()) {
+            match build(&found, env, &mut warnings) {
+                Ok(server) => _ = slot.insert(server),
+                Err(error) => warnings.push(complaint(&found, &error)),
+            }
+        }
+    }
+    (servers.into_values().collect(), warnings)
 }
 
 /// What a server is, in one line without secrets: `npx (2 args)` or `https://host/path`.
@@ -103,6 +146,148 @@ pub fn summary(server: &McpServer) -> String {
         [] => what,
         names => format!("{what}, reads ${}", names.join(", $")),
     }
+}
+
+fn build(found: &Definition, env: Env, warnings: &mut Vec<String>) -> Result<McpServer> {
+    let mut missing = Vec::new();
+    let mut transport = definition::expand(definition::parse(&found.raw)?, env, &mut missing);
+    if found.source == CODEX {
+        definition::add_codex_headers(&found.raw, &mut transport, env, &mut missing)?;
+    }
+    missing.sort();
+    missing.dedup();
+    for name in missing {
+        warnings.push(complaint(found, &anyhow!("${name} is not set")));
+    }
+    Ok(McpServer {
+        name: found.name.clone(),
+        transport,
+        source: found.source.into(),
+        trusted: true,
+        sse: found.raw["type"] == "sse",
+    })
+}
+
+fn complaint(found: &Definition, error: &anyhow::Error) -> String {
+    format!("`{}` in {}: {error}", found.name, found.source)
+}
+
+/// The user's own files, most specific first.
+fn user_definitions(paths: &Paths, warnings: &mut Vec<String>) -> Vec<Definition> {
+    let gemini = paths.home.join(".gemini");
+    let json = |source, path: &Path, warnings: &mut Vec<String>| {
+        let config = read(path, MAX_USER_BYTES, parse_json, warnings);
+        definitions(&config["mcpServers"], source, warnings)
+    };
+    let mut found = json("kd", &paths.config.join("mcp.json"), warnings);
+    found.extend(claude_definitions(paths, warnings));
+    found.extend(codex_definitions(paths, warnings));
+    for (source, path) in [
+        ("antigravity", gemini.join("config/mcp_config.json")),
+        ("antigravity", gemini.join("settings.json")),
+        ("kiro", paths.home.join(".kiro/settings/mcp.json")),
+    ] {
+        found.extend(json(source, &path, warnings));
+    }
+    found
+}
+
+fn codex_definitions(paths: &Paths, warnings: &mut Vec<String>) -> Vec<Definition> {
+    let file = paths.codex.join("config.toml");
+    let config = read(&file, MAX_USER_BYTES, parse_toml, warnings);
+    definitions(&config["mcp_servers"], CODEX, warnings)
+}
+
+fn claude_definitions(paths: &Paths, warnings: &mut Vec<String>) -> Vec<Definition> {
+    // Claude Code keeps this file next to the default directory but inside a custom one.
+    let file = if paths.claude == paths.home.join(".claude") {
+        paths.home.join(".claude.json")
+    } else {
+        paths.claude.join(".claude.json")
+    };
+    let config = read(&file, MAX_USER_BYTES, parse_json, warnings);
+    let real = paths.project.canonicalize().ok();
+    let project = [Some(&paths.project), real.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|dir| &config["projects"][&*dir.to_string_lossy()])
+        .find(|project| project.is_object())
+        .unwrap_or(&Value::Null);
+    let mut found = definitions(&project["mcpServers"], "claude", warnings);
+    found.extend(definitions(&config["mcpServers"], "claude", warnings));
+    if let Some(off) = project["disabledMcpServers"].as_array() {
+        found.retain(|found| !off.iter().any(|name| *name == found.name));
+    }
+    found
+}
+
+fn definitions(
+    servers: &Value,
+    source: &'static str,
+    warnings: &mut Vec<String>,
+) -> Vec<Definition> {
+    let Some(servers) = servers.as_object() else {
+        if !servers.is_null() {
+            warnings.push(format!("the MCP server list in {source} is not a table"));
+        }
+        return Vec::new();
+    };
+    servers
+        .iter()
+        .filter(|(name, raw)| is_usable(name) && is_enabled(raw))
+        .map(|(name, raw)| Definition {
+            name: name.clone(),
+            source,
+            raw: raw.clone(),
+        })
+        .collect()
+}
+
+fn is_usable(name: &str) -> bool {
+    !name.is_empty() && !name.contains(char::is_control) && !name.eq_ignore_ascii_case(RESERVED)
+}
+
+fn is_enabled(raw: &Value) -> bool {
+    raw["disabled"] != true && raw["enabled"] != false
+}
+
+/// A missing, empty or broken file is `Null`. Broken ones also leave a warning, so that one typo
+/// does not hide every other server.
+fn read(
+    path: &Path,
+    limit: u64,
+    parse: fn(&str) -> Result<Value>,
+    warnings: &mut Vec<String>,
+) -> Value {
+    let text = match read_capped(path, limit) {
+        Ok(text) => text.unwrap_or_default(),
+        Err(error) => {
+            warnings.push(format!("{error:#}"));
+            return Value::Null;
+        }
+    };
+    let text = text.trim_start_matches('\u{feff}');
+    if text.trim().is_empty() {
+        return Value::Null;
+    }
+    parse(text).unwrap_or_else(|error| {
+        warnings.push(format!("{}: {error:#}", path.display()));
+        Value::Null
+    })
+}
+
+fn parse_json(text: &str) -> Result<Value> {
+    serde_json::from_str(text).context("invalid JSON")
+}
+
+/// The parser's own message quotes the offending line, which may hold a token.
+fn parse_toml(text: &str) -> Result<Value> {
+    let table: toml::Table = text.parse().map_err(|error: toml::de::Error| {
+        let at = error.span().map_or(0, |span| span.start);
+        let line = text.bytes().take(at).filter(|byte| *byte == b'\n').count() + 1;
+        anyhow!("invalid TOML near line {line}")
+    })?;
+    Ok(serde_json::to_value(table)?)
 }
 
 /// The executable's name.
@@ -165,7 +350,177 @@ fn looks_secret(segment: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use serde_json::json;
+
     use super::*;
+
+    fn sandbox() -> (tempfile::TempDir, Paths) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::sandbox(dir.path());
+        fs::create_dir_all(&paths.project).unwrap();
+        (dir, paths)
+    }
+
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn servers(path: &Path, servers: &Value) {
+        write(path, &json!({ "mcpServers": servers }).to_string());
+    }
+
+    fn env(name: &str) -> Option<String> {
+        (name == "TOKEN").then(|| "hunter2".into())
+    }
+
+    fn run(paths: &Paths) -> (Vec<McpServer>, Vec<String>) {
+        discover_with(paths, &env)
+    }
+
+    /// Everything found, as `name source` with a `?` for untrusted ones.
+    fn listing(paths: &Paths) -> Vec<String> {
+        let (found, warnings) = run(paths);
+        assert_eq!(warnings, [""; 0]);
+        found
+            .iter()
+            .map(|s| {
+                format!(
+                    "{} {}{}",
+                    s.name,
+                    s.source,
+                    if s.trusted { "" } else { "?" }
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nothing_configured_means_no_servers() {
+        let (_dir, paths) = sandbox();
+        write(&paths.project.join(".mcp.json"), "");
+        write(&paths.codex.join("config.toml"), " \n");
+        write(&paths.home.join(".gemini/settings.json"), "{}");
+        assert_eq!(discover(&paths), (vec![], vec![]));
+    }
+
+    #[test]
+    fn every_harness_contributes() {
+        let (_dir, paths) = sandbox();
+        let one = |name: &str| json!({ name: { "command": "x" } });
+        servers(&paths.config.join("mcp.json"), &one("a"));
+        servers(&paths.home.join(".claude.json"), &one("b"));
+        write(
+            &paths.codex.join("config.toml"),
+            "[mcp_servers.c]\ncommand = \"x\"\n[mcp_servers.off]\ncommand = \"x\"\nenabled = false\n",
+        );
+        servers(
+            &paths.home.join(".gemini/config/mcp_config.json"),
+            &json!({ "d": { "serverUrl": "https://d" }, "off": { "command": "x", "disabled": true } }),
+        );
+        servers(&paths.home.join(".gemini/settings.json"), &one("e"));
+        servers(&paths.home.join(".kiro/settings/mcp.json"), &one("f"));
+        assert_eq!(
+            listing(&paths),
+            [
+                "a kd",
+                "b claude",
+                "c codex",
+                "d antigravity",
+                "e antigravity",
+                "f kiro",
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_project_entries_win_and_can_switch_servers_off() {
+        let (dir, paths) = sandbox();
+        let mut paths = paths;
+        paths.claude = dir.path().join("custom");
+        let project = paths.project.canonicalize().unwrap();
+        let config = json!({
+            "mcpServers": { "a": { "command": "global" }, "b": { "command": "x" } },
+            "projects": { project.to_str().unwrap(): {
+                "mcpServers": { "a": { "command": "local" } },
+                "disabledMcpServers": ["b"],
+            }},
+        });
+        write(&paths.claude.join(".claude.json"), &config.to_string());
+        let (found, _) = run(&paths);
+        assert_eq!(found.len(), 1);
+        assert_eq!(summary(&found[0]), "local");
+    }
+
+    #[test]
+    fn user_servers_are_expanded_and_sse_is_noted() {
+        let (_dir, paths) = sandbox();
+        servers(
+            &paths.home.join(".claude.json"),
+            &json!({ "a": {
+                "type": "sse",
+                "url": "https://x",
+                "headers": { "Authorization": "Bearer ${TOKEN}", "X": "${NOPE}${NOPE}" },
+            }}),
+        );
+        write(
+            &paths.codex.join("config.toml"),
+            "[mcp_servers.b]\nurl = \"https://y\"\nbearer_token_env_var = \"TOKEN\"\n",
+        );
+        let (found, warnings) = run(&paths);
+        assert_eq!(warnings, ["`a` in claude: $NOPE is not set"]);
+        assert_eq!((found[0].sse, found[1].sse), (true, false));
+        for server in found {
+            let Transport::Http { headers, .. } = server.transport else {
+                unreachable!()
+            };
+            assert_eq!(headers["Authorization"], "Bearer hunter2");
+        }
+    }
+
+    #[test]
+    fn one_broken_file_or_entry_does_not_hide_the_others() {
+        let (_dir, paths) = sandbox();
+        write(
+            &paths.home.join(".claude.json"),
+            r#"{"mcpServers": {"x": "hunter2" oops}}"#,
+        );
+        write(
+            &paths.codex.join("config.toml"),
+            "ok = 1\ntoken = \"hunter2\" oops\n",
+        );
+        servers(&paths.home.join(".gemini/settings.json"), &json!([1]));
+        servers(
+            &paths.config.join("mcp.json"),
+            &json!({ "good": { "command": "x" }, "bad": { "args": ["hunter2"] } }),
+        );
+        let (found, warnings) = run(&paths);
+        assert_eq!(found.len(), 1);
+        let all = warnings.join("\n");
+        assert_eq!(warnings.len(), 4, "{all}");
+        assert!(!all.contains("hunter2"), "{all}");
+        for part in [
+            "invalid JSON",
+            "invalid TOML near line 2",
+            "in antigravity is not a table",
+            "`bad` in kd: needs a `command` or a `url`",
+        ] {
+            assert!(all.contains(part), "{part} missing in {all}");
+        }
+    }
+
+    #[test]
+    fn reserved_and_unprintable_names_are_skipped() {
+        let (_dir, paths) = sandbox();
+        let entry = json!({ "command": "x" });
+        servers(
+            &paths.config.join("mcp.json"),
+            &json!({ "KD": entry, "": entry, "a\nb": entry, "GitHub MCP": entry }),
+        );
+        assert_eq!(listing(&paths), ["GitHub MCP kd"]);
+    }
 
     fn server(transport: Transport) -> McpServer {
         McpServer {
