@@ -1,0 +1,11 @@
+/target
+/coverage
+lcov.info
+# kd runtime state inside a project
+/.kd/assets
+/.kd/worktrees
+# editors / OS
+.DS_Store
+.idea
+.vscode
+*.swp
