@@ -48,7 +48,9 @@ impl Rgb {
         let cube = Self(STEPS[r], STEPS[g], STEPS[b]);
         let step = (((self.luma() - 8.0) / 10.0).round().clamp(0.0, 23.0)) as u8;
         let grey = 8 + step * 10;
-        if distance(Self(grey, grey, grey)) < distance(cube) {
+        // Greys are often the closer match for dim colours, but they drain the gradients.
+        let chroma = self.0.max(self.1).max(self.2) - self.0.min(self.1).min(self.2);
+        if chroma < 40 && distance(Self(grey, grey, grey)) < distance(cube) {
             232 + step
         } else {
             (16 + 36 * r + 6 * g + b) as u8
@@ -159,7 +161,7 @@ pub const THEMES: [Theme; 3] = [
         line: Rgb(66, 50, 100),
         fg: Rgb(236, 230, 248),
         muted: Rgb(155, 143, 186),
-        faint: Rgb(103, 91, 138),
+        faint: Rgb(122, 108, 160),
         sweep: [Rgb(255, 45, 149), Rgb(255, 146, 60), Rgb(33, 222, 200)],
         ok: Rgb(61, 226, 160),
         warn: Rgb(255, 196, 84),
@@ -175,7 +177,7 @@ pub const THEMES: [Theme; 3] = [
         line: Rgb(104, 74, 46),
         fg: Rgb(246, 232, 205),
         muted: Rgb(190, 163, 125),
-        faint: Rgb(139, 111, 78),
+        faint: Rgb(156, 127, 92),
         sweep: [Rgb(232, 149, 66), Rgb(247, 222, 172), Rgb(112, 134, 226)],
         ok: Rgb(163, 196, 104),
         warn: Rgb(245, 190, 80),
@@ -191,7 +193,7 @@ pub const THEMES: [Theme; 3] = [
         line: Rgb(70, 65, 60),
         fg: Rgb(226, 220, 211),
         muted: Rgb(155, 147, 137),
-        faint: Rgb(108, 101, 94),
+        faint: Rgb(126, 118, 110),
         sweep: [Rgb(128, 116, 104), Rgb(206, 176, 138), Rgb(238, 229, 214)],
         ok: Rgb(168, 184, 146),
         warn: Rgb(219, 181, 118),
@@ -269,7 +271,7 @@ pub const fn glyph(id: ProviderId) -> &'static str {
         ProviderId::Claude => "✺",
         ProviderId::Antigravity => "▲",
         ProviderId::Kiro => "◈",
-        ProviderId::Codex => "⬢",
+        ProviderId::Codex => "◉",
     }
 }
 
@@ -359,6 +361,7 @@ mod tests {
         assert_eq!(Rgb(255, 255, 255).ansi256(), 231);
         assert_eq!(Rgb(255, 0, 0).ansi256(), 196);
         assert_eq!(Rgb(128, 128, 128).ansi256(), 244);
+        assert_eq!(Rgb(120, 70, 60).ansi256(), 95);
     }
 
     #[test]
