@@ -98,13 +98,17 @@ pub fn hand_over(spec: &Spec, args: &[&str]) -> Result<ExitStatus> {
 /// Asks the CLI whether it is signed in. Never opens a browser.
 #[must_use]
 pub fn status(id: ProviderId, spec: &Spec) -> Status {
+    status_within(id, spec, PROBE_TIMEOUT)
+}
+
+pub(super) fn status_within(id: ProviderId, spec: &Spec, patience: Duration) -> Status {
     let args: &[&str] = match id {
         ProviderId::Claude => &["auth", "status", "--json"],
         ProviderId::Kiro => &["whoami", "--format", "json"],
         ProviderId::Codex => &["login", "status"],
         ProviderId::Antigravity => return Status::Unknown,
     };
-    let Some((ok, output)) = probe(spec.clone().args(args).command()) else {
+    let Some((ok, output)) = probe(spec.clone().args(args).command(), patience) else {
         return Status::Unknown;
     };
     let json: Value = serde_json::from_str(&output).unwrap_or_else(|_| {
@@ -129,12 +133,12 @@ pub fn status(id: ProviderId, spec: &Spec) -> Status {
 /// The CLI's version line, if it runs at all.
 #[must_use]
 pub fn version(spec: &Spec) -> Option<String> {
-    let (ok, output) = probe(spec.clone().args(["--version"]).command())?;
+    let (ok, output) = probe(spec.clone().args(["--version"]).command(), PROBE_TIMEOUT)?;
     ok.then(|| output.lines().next().unwrap_or_default().trim().to_string())
 }
 
 /// Runs a short command without a terminal. `None` when it will not start or hangs.
-fn probe(mut command: Command) -> Option<(bool, String)> {
+fn probe(mut command: Command, patience: Duration) -> Option<(bool, String)> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -146,7 +150,7 @@ fn probe(mut command: Command) -> Option<(bool, String)> {
         let _ = stdout.by_ref().take(256 * 1024).read_to_end(&mut text);
         String::from_utf8_lossy(&text).into_owned()
     });
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let deadline = Instant::now() + patience;
     let status = loop {
         if let Ok(Some(status)) = child.try_wait() {
             break status;
