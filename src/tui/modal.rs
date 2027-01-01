@@ -163,3 +163,101 @@ fn dim(buf: &mut Buffer, area: Rect, app: &App) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{Receiver, channel};
+
+    use ratatui::crossterm::event::KeyCode;
+
+    use super::*;
+    use crate::{
+        event::{Decision, EngineEvent, LaneId, PermissionRequest, ToolKind},
+        tui::testing::*,
+    };
+
+    fn ask(app: &mut App, lane: LaneId, detail: &str, now: Instant) -> Receiver<Decision> {
+        let (reply, answer) = channel();
+        let request = PermissionRequest {
+            title: "Run command".into(),
+            detail: detail.into(),
+            kind: ToolKind::Execute,
+        };
+        app.on_event(
+            EngineEvent::Permission {
+                lane,
+                request,
+                reply,
+            },
+            now,
+        );
+        answer
+    }
+
+    #[test]
+    fn it_names_the_lane_the_tool_and_everything_it_does() {
+        let (mut app, now) = app();
+        open(&mut app, 1, "tukang", now);
+        let _a = ask(&mut app, 1, "rm -rf /\x1b[2K\rls", now);
+        let _b = ask(&mut app, 7, "x", now);
+        let text = screen(&app, 120, 30, now);
+        for part in [
+            "PERMISSION 1 of 2",
+            "▲ tukang wants to use",
+            "Run command",
+            "rm -rf /<U+001B>[2K<U+000D>ls",
+            "y  allow once",
+            "a  every \"Run command\" this session",
+            "n  deny",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        app.asks.pop_front();
+        assert!(screen(&app, 120, 30, now).contains("? lane 7 wants"));
+    }
+
+    #[test]
+    fn a_long_request_says_there_is_more_and_scrolls_to_the_end() {
+        let (mut app, now) = app();
+        let lines: Vec<_> = (0..60).map(|n| format!("step {n}")).collect();
+        let _a = ask(&mut app, 0, &lines.join("\n"), now);
+        let text = screen(&app, 80, 24, now);
+        assert!(text.contains("more below, Down to read") && !text.contains("step 59"));
+        app.presented(Rect::new(0, 0, 80, 24), now);
+        for _ in 0..20 {
+            press(&mut app, KeyCode::PageDown, now + secs(1));
+        }
+        let text = screen(&app, 80, 24, now);
+        assert!(text.contains("step 59") && text.contains("more above"));
+    }
+
+    #[test]
+    fn keys_light_up_once_they_count() {
+        let (mut app, now) = app();
+        let _a = ask(&mut app, 0, "ls", now);
+        let lit = |app: &App, at| {
+            let buffer = frame(app, 80, 24, at);
+            buffer
+                .content
+                .iter()
+                .any(|cell| cell.symbol() == "y" && cell.bg == app.theme.ok.into())
+        };
+        assert!(!lit(&app, now + secs(9)));
+        app.presented(Rect::new(0, 0, 80, 24), now);
+        assert!(!lit(&app, now + ms(100)) && lit(&app, now + ms(300)));
+    }
+
+    #[test]
+    fn it_fits_or_asks_for_room() {
+        let (mut app, now) = app();
+        let _a = ask(&mut app, 0, "ls", now);
+        for (w, label) in [(34, "session"), (56, "allow this session")] {
+            let text = screen(&app, w, 9, now);
+            assert!(text.contains(label) && text.contains("deny"), "{text}");
+        }
+        assert!(screen(&app, 33, 9, now).contains("Permission needed"));
+        for (w, h) in [(1, 1), (5, 2), (200, 8)] {
+            screen(&app, w, h, now);
+        }
+    }
+}
