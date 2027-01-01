@@ -27,8 +27,8 @@ use crate::{
     process::{LineChild, Next, Spec},
 };
 
-/// How long Codex gets to confirm an interrupted turn.
-const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
+/// How long Codex gets to confirm an interrupted turn. It takes a fraction of a second.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 
 pub struct Codex {
     launch: Launch,
