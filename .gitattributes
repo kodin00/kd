@@ -1,0 +1,8 @@
+* text=auto eol=lf
+
+*.sh        text eol=lf
+.githooks/* text eol=lf
+*.rs        text eol=lf diff=rust
+
+Cargo.lock linguist-generated=true
+mise.lock  linguist-generated=true
