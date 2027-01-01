@@ -7,17 +7,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Result;
 use ratatui::{
     crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind},
     text::Line,
 };
 
-use crate::event::{AgentEvent, EngineEvent, LaneId, LaneStatus, MAIN, ModelInfo, UiAction, Usage};
+use crate::{
+    config::ProviderId,
+    event::{AgentEvent, EngineEvent, LaneId, LaneStatus, MAIN, UiAction, Usage},
+};
 
 use super::{
     Boot,
     command::{self, Choice, Command},
     composer::Composer,
+    picker::{Kind, Offer, Offers, Pick, Picker},
     text::one_line,
     theme::Depth,
 };
@@ -27,6 +32,7 @@ const QUIT_WINDOW: Duration = Duration::from_secs(2);
 /// Finished workers kept around to look back at.
 const MAX_CLOSED: usize = 12;
 const WHEEL: isize = 3;
+const BUSY: &str = "An agent is still working. Press Esc to stop it first.";
 
 /// One block of a transcript. Agent text is stored raw and cleaned when drawn, because an escape
 /// sequence can arrive split over two deltas.
@@ -248,8 +254,13 @@ pub struct App {
     pub depth: Depth,
     pub project: String,
     pub branch: Option<String>,
-    /// The model the user talks to, once there is one.
-    pub model: Option<ModelInfo>,
+    /// The model the user talks to and what there is to choose from.
+    pub offers: Offers,
+    pub picker: Option<Picker>,
+    /// A sign-in the user asked for. Whoever owns the terminal takes it.
+    pub login: Option<(ProviderId, Option<String>)>,
+    /// A model was picked and the engine has not answered yet.
+    switching: bool,
     pub skills: Vec<String>,
     /// The one the user talks to is always first.
     pub lanes: Vec<Lane>,
@@ -282,7 +293,10 @@ impl App {
             depth,
             project: one_line(&boot.project),
             branch: boot.branch.as_deref().map(one_line),
-            model: boot.model,
+            offers: Offers::new(boot.model),
+            picker: None,
+            login: None,
+            switching: false,
             skills: boot.skills.iter().map(|name| one_line(name)).collect(),
             lanes: vec![main],
             focus: MAIN,
@@ -301,6 +315,41 @@ impl App {
         }
     }
 
+    /// What to ask the engine first. Without a model the user gets to pick one.
+    pub fn start(&mut self) -> Vec<UiAction> {
+        if self.offers.current.is_some() {
+            return Vec::new();
+        }
+        self.open_picker(Kind::Model)
+    }
+
+    fn open_picker(&mut self, kind: Kind) -> Vec<UiAction> {
+        self.picker = Some(Picker::new(kind));
+        vec![UiAction::ListModels]
+    }
+
+    fn sign_in(&mut self, provider: ProviderId, method: Option<String>) {
+        if self.turn.is_some() {
+            self.flash = Some(BUSY.into());
+        } else {
+            self.login = Some((provider, method));
+        }
+    }
+
+    /// The user is back from signing in.
+    pub fn signed_in(&mut self, provider: ProviderId, result: Result<()>) -> Vec<UiAction> {
+        if let Err(error) = result {
+            self.focus = MAIN;
+            self.follow();
+            self.main_mut().push(Item::Error(format!("{error:#}")));
+        }
+        self.offers.forget(provider);
+        if self.picker.is_none() && self.offers.current.is_none() {
+            return self.open_picker(Kind::Model);
+        }
+        vec![UiAction::ListModels]
+    }
+
     /// Time since start, which turns the spinner.
     #[must_use]
     pub fn clock(&self, now: Instant) -> Duration {
@@ -317,6 +366,10 @@ impl App {
     #[must_use]
     pub fn frame_interval(&self) -> Option<Duration> {
         let ms = Duration::from_millis;
+        let loading = |picker: &Picker| picker.is_loading(&self.offers);
+        if self.picker.as_ref().is_some_and(loading) {
+            return Some(ms(90));
+        }
         if self.turn.is_some() || self.lanes.iter().any(|l| l.status == Status::Working) {
             Some(ms(90))
         } else {
@@ -391,9 +444,23 @@ impl App {
                 lane.name = one_line(&model.name);
                 // What the last model said about itself no longer holds.
                 (lane.context, lane.speed) = (None, None);
-                self.model = Some(model);
+                self.offers.current = Some(model);
+                self.switching = false;
             }
-            EngineEvent::Models { .. } => {}
+            EngineEvent::Models {
+                provider,
+                models,
+                problem,
+            } => {
+                self.offers.answer(Offer {
+                    provider,
+                    models,
+                    problem,
+                });
+                if let Some(picker) = &mut self.picker {
+                    picker.settle(&self.offers);
+                }
+            }
             EngineEvent::LaneOpened {
                 lane, name, title, ..
             } => self.open(lane, &name, &title, now),
@@ -411,7 +478,10 @@ impl App {
             EngineEvent::Permission { .. }
             | EngineEvent::ModeChanged { .. }
             | EngineEvent::CrewChanged { .. } => {}
-            EngineEvent::Notice { text } => self.main_mut().push(Item::Notice(text)),
+            EngineEvent::Notice { text } => {
+                self.switching = false;
+                self.main_mut().push(Item::Notice(text));
+            }
         }
         Vec::new()
     }
@@ -517,7 +587,10 @@ impl App {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => Some(self.on_key(*key, now)),
             Event::Paste(text) => {
-                self.type_in(text);
+                match &mut self.picker {
+                    Some(picker) => picker.type_in(text),
+                    None => self.type_in(text),
+                }
                 Some(Vec::new())
             }
             Event::Mouse(mouse) => {
@@ -526,7 +599,10 @@ impl App {
                     MouseEventKind::ScrollDown => WHEEL,
                     _ => return None,
                 };
-                self.scroll(delta);
+                match &mut self.picker {
+                    Some(picker) => picker.step(&self.offers, delta.signum()),
+                    None => self.scroll(delta),
+                }
                 Some(Vec::new())
             }
             Event::Resize(..) => Some(Vec::new()),
@@ -543,6 +619,9 @@ impl App {
         }
         self.quit_armed = None;
         self.flash = None;
+        if self.picker.is_some() {
+            return self.pick(key, ctrl, alt);
+        }
         match key.code {
             KeyCode::Char('j') if ctrl => self.type_in("\n"),
             KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -576,6 +655,41 @@ impl App {
                 self.composer.set(&last);
             }
             _ => self.edit(key, ctrl, alt),
+        }
+        Vec::new()
+    }
+
+    /// A key while a list is open.
+    fn pick(&mut self, key: KeyEvent, ctrl: bool, alt: bool) -> Vec<UiAction> {
+        let Some(picker) = &mut self.picker else {
+            return Vec::new();
+        };
+        match key.code {
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Up => picker.step(&self.offers, -1),
+            KeyCode::Down | KeyCode::Tab => picker.step(&self.offers, 1),
+            KeyCode::PageUp => picker.step(&self.offers, -8),
+            KeyCode::PageDown => picker.step(&self.offers, 8),
+            KeyCode::Backspace if ctrl || alt => picker.clear(),
+            KeyCode::Backspace => picker.backspace(),
+            KeyCode::Char('u' | 'w') if ctrl => picker.clear(),
+            KeyCode::Char(c) if ctrl == alt => picker.type_in(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Enter => match picker.selection(&self.offers) {
+                Some(Pick::Model(provider, id)) => {
+                    self.picker = None;
+                    self.switching = true;
+                    return vec![UiAction::SetModel(format!("{provider}:{id}"))];
+                }
+                Some(Pick::Login(provider)) => {
+                    // The list of models is where the user wants to go back to.
+                    if picker.kind == Kind::Login {
+                        self.picker = None;
+                    }
+                    self.sign_in(provider, None);
+                }
+                None => {}
+            },
+            _ => {}
         }
         Vec::new()
     }
@@ -682,8 +796,11 @@ impl App {
         let action = if command::is_command(&text) {
             match command::parse(&text, &self.skills) {
                 Ok(Command::Act(UiAction::Undo | UiAction::NewSession)) if self.turn.is_some() => {
-                    self.flash =
-                        Some("An agent is still working. Press Esc to stop it first.".into());
+                    self.flash = Some(BUSY.into());
+                    return Vec::new();
+                }
+                Ok(Command::Login(_)) if self.turn.is_some() => {
+                    self.flash = Some(BUSY.into());
                     return Vec::new();
                 }
                 Ok(command) => command,
@@ -695,12 +812,22 @@ impl App {
         } else {
             Command::Act(UiAction::Prompt(text.clone()))
         };
+        // The text stays where it is until there is somebody to send it to.
+        if matches!(action, Command::Act(UiAction::Prompt(_))) && self.offers.current.is_none() {
+            if self.switching {
+                self.flash = Some("One moment, the model is being set.".into());
+                return Vec::new();
+            }
+            return self.open_picker(Kind::Model);
+        }
         self.composer.take();
         self.composer.remember(&text);
         self.edited();
         self.focus = MAIN;
         self.follow();
         match action {
+            Command::Pick(kind) => return self.open_picker(kind),
+            Command::Login((provider, method)) => self.sign_in(provider, method),
             Command::Help => self.main_mut().push(Item::Notice(command::help())),
             Command::Act(UiAction::Prompt(text)) if self.turn.is_some() => {
                 self.queue.push_back(text);
@@ -710,6 +837,7 @@ impl App {
                 match action {
                     UiAction::Quit => self.quit = true,
                     UiAction::NewSession => self.reset(now),
+                    UiAction::SetModel(_) => self.switching = true,
                     _ => {}
                 }
                 return vec![action];
@@ -897,6 +1025,163 @@ mod tests {
         assert!(app.quit);
     }
 
+    /// Starts without a model, like the very first time.
+    fn first_start() -> (App, Instant) {
+        let now = Instant::now();
+        let mut app = App::new(
+            Boot {
+                model: None,
+                ..boot()
+            },
+            Depth::True,
+            now,
+        );
+        assert_eq!(app.start(), [UiAction::ListModels]);
+        (app, now)
+    }
+
+    #[test]
+    fn the_first_start_asks_for_a_model() {
+        let (mut app, now) = app();
+        assert!(app.start().is_empty() && app.picker.is_none());
+
+        let (mut app, _) = first_start();
+        assert!(app.picker.is_some());
+        press(&mut app, KeyCode::Esc, now);
+        assert!(app.picker.is_none());
+        // A prompt nobody can take stays in the editor.
+        assert_eq!(send(&mut app, "fix it", now), [UiAction::ListModels]);
+        assert_eq!(app.composer.text(), "fix it");
+        offer(&mut app, ProviderId::Claude, now);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter, now),
+            [UiAction::SetModel("claude:claude-opus-5-6".into())]
+        );
+        // Nothing changes before the engine says so.
+        assert_eq!(app.main().name, "");
+        assert!(press(&mut app, KeyCode::Enter, now).is_empty());
+        assert!(app.flash.as_deref().unwrap().contains("being set"));
+        let model = model(ProviderId::Claude, "claude-opus-5-6", "Claude Opus 5.6");
+        app.on_event(EngineEvent::ModelChanged { model }, now);
+        assert_eq!(app.main().name, "Claude Opus 5.6");
+        assert_eq!(press(&mut app, KeyCode::Enter, now), prompt("fix it"));
+    }
+
+    #[test]
+    fn a_model_that_cannot_be_set_can_be_picked_again() {
+        let (mut app, now) = first_start();
+        press(&mut app, KeyCode::Esc, now);
+        assert_eq!(
+            send(&mut app, "/model nope", now),
+            [UiAction::SetModel("nope".into())]
+        );
+        let text = "no model fits".into();
+        app.on_event(EngineEvent::Notice { text }, now);
+        assert_eq!(send(&mut app, "go", now), [UiAction::ListModels]);
+    }
+
+    #[test]
+    fn a_list_takes_the_keys() {
+        let (mut app, now) = app();
+        assert_eq!(send(&mut app, "/model", now), [UiAction::ListModels]);
+        for provider in [ProviderId::Codex, ProviderId::Claude] {
+            offer(&mut app, provider, now);
+        }
+        let typed = |app: &App| app.picker.as_ref().unwrap().filter.clone();
+        type_text(&mut app, "son x", now);
+        press(&mut app, KeyCode::Backspace, now);
+        app.on_input(&Event::Paste("a\nb\x1b[2J".into()), now);
+        assert_eq!(typed(&app), "son a b");
+        ctrl(&mut app, 'u', now);
+        key(&mut app, KeyCode::Char('x'), KeyModifiers::ALT, now);
+        assert_eq!(typed(&app), "");
+        assert!(press(&mut app, KeyCode::Enter, now).len() == 1);
+
+        send(&mut app, "/model", now);
+        for (code, want) in [
+            (KeyCode::Down, "claude:claude-sonnet-5-6"),
+            (KeyCode::Tab, "codex:gpt-6.2-sol"),
+            (KeyCode::Tab, "claude:claude-opus-5-6"),
+            (KeyCode::Up, "codex:gpt-6.2-sol"),
+            (KeyCode::PageUp, "claude:claude-opus-5-6"),
+            (KeyCode::PageDown, "codex:gpt-6.2-sol"),
+            (KeyCode::F(1), "codex:gpt-6.2-sol"),
+        ] {
+            press(&mut app, code, now);
+            let pick = app.picker.as_ref().unwrap().selection(&app.offers);
+            let Some(Pick::Model(provider, id)) = pick else {
+                panic!("no model is selected")
+            };
+            assert_eq!(format!("{provider}:{id}"), want);
+        }
+        wheel(&mut app, MouseEventKind::ScrollUp, now);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter, now),
+            [UiAction::SetModel("claude:claude-sonnet-5-6".into())]
+        );
+        assert!(app.picker.is_none() && app.composer.is_empty());
+        // Ctrl+C still gets the user out.
+        send(&mut app, "/model", now);
+        ctrl(&mut app, 'c', now);
+        assert_eq!(ctrl(&mut app, 'c', now), [UiAction::Quit]);
+    }
+
+    #[test]
+    fn signing_in_goes_through_the_owner_of_the_terminal() {
+        let (mut app, now) = app();
+        send(&mut app, "/login kiro device", now);
+        let login = app.login.take().unwrap();
+        assert_eq!(login, (ProviderId::Kiro, Some("device".into())));
+        let error = Err(anyhow::anyhow!("no browser\x1b[2J"));
+        assert_eq!(
+            app.signed_in(ProviderId::Kiro, error),
+            [UiAction::ListModels]
+        );
+        assert!(screen(&app, 80, 24, now).contains("✗ no browser"));
+        assert!(app.picker.is_none());
+
+        assert_eq!(send(&mut app, "/login", now), [UiAction::ListModels]);
+        press(&mut app, KeyCode::Down, now);
+        press(&mut app, KeyCode::Enter, now);
+        assert_eq!(app.login.take(), Some((ProviderId::Antigravity, None)));
+        assert!(app.picker.is_none());
+
+        // Never under a running turn.
+        send(&mut app, "go", now);
+        send(&mut app, "/login kiro", now);
+        assert!(app.login.is_none());
+        assert!(app.flash.as_deref().unwrap().contains("still working"));
+        assert_eq!(app.composer.text(), "/login kiro");
+        app.composer.take();
+        send(&mut app, "/login", now);
+        press(&mut app, KeyCode::Enter, now);
+        assert!(app.login.is_none() && app.flash.is_some());
+    }
+
+    #[test]
+    fn a_signed_out_provider_signs_in_from_the_list_of_models() {
+        let (mut app, now) = first_start();
+        let out = EngineEvent::Models {
+            provider: ProviderId::Kiro,
+            models: Vec::new(),
+            problem: Some("Not signed in".into()),
+        };
+        app.on_event(out, now);
+        press(&mut app, KeyCode::Enter, now);
+        assert_eq!(app.login.take(), Some((ProviderId::Kiro, None)));
+        assert!(app.picker.is_some());
+        assert_eq!(
+            app.signed_in(ProviderId::Kiro, Ok(())),
+            [UiAction::ListModels]
+        );
+        let text = screen(&app, 80, 24, now);
+        assert!(!text.contains("Not signed in"), "{text}");
+        // Without a list, signing in leads to one as long as there is no model.
+        press(&mut app, KeyCode::Esc, now);
+        app.signed_in(ProviderId::Kiro, Ok(()));
+        assert!(app.picker.is_some());
+    }
+
     #[test]
     fn a_new_session_forgets_everything() {
         let (mut app, now) = app();
@@ -1034,7 +1319,7 @@ mod tests {
         press(&mut app, KeyCode::Down, now);
         assert_eq!(app.picked, 1);
         press(&mut app, KeyCode::Tab, now);
-        assert_eq!(app.composer.text(), "/skills");
+        assert_eq!(app.composer.text(), "/model");
         assert!(app.popup().is_empty());
         app.composer.take();
         // A command that takes nothing runs on the first Enter.
@@ -1185,6 +1470,13 @@ mod tests {
     fn motion_stops_when_nothing_happens() {
         let (mut app, now) = app();
         assert_eq!(app.frame_interval(), None);
+        send(&mut app, "/model", now);
+        assert!(app.frame_interval().is_some());
+        for provider in ProviderId::ALL {
+            offer(&mut app, provider, now);
+        }
+        assert_eq!(app.frame_interval(), None);
+        press(&mut app, KeyCode::Esc, now);
         let later = now + secs(1);
         send(&mut app, "go", later);
         assert!(app.frame_interval().is_some());

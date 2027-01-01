@@ -105,6 +105,26 @@ pub fn close(app: &mut App, lane: LaneId, status: LaneStatus, now: Instant) {
     );
 }
 
+/// The provider answers with the models it has.
+pub fn offer(app: &mut App, provider: ProviderId, now: Instant) {
+    let mut models = match provider {
+        ProviderId::Claude => vec![
+            model(provider, "claude-opus-5-6", "Claude Opus 5.6"),
+            model(provider, "claude-sonnet-5-6", "Claude Sonnet 5.6"),
+        ],
+        ProviderId::Antigravity => vec![model(provider, "gemini-4-neon", "Gemini 4 Neon")],
+        ProviderId::Kiro => vec![model(provider, "auto", "Kiro Auto")],
+        ProviderId::Codex => vec![model(provider, "gpt-6.2-sol", "GPT-6.2-Sol")],
+    };
+    models[0].about = "Deep work".into();
+    let event = EngineEvent::Models {
+        provider,
+        models,
+        problem: None,
+    };
+    app.on_event(event, now);
+}
+
 /// Draws one frame.
 pub fn frame(app: &App, width: u16, height: u16, now: Instant) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();

@@ -1,11 +1,17 @@
 //! Slash commands: parsing and completion.
 
-use crate::event::UiAction;
+use crate::{config::ProviderId, event::UiAction};
+
+use super::picker::Kind;
 
 /// What a line in the composer means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Help,
+    /// Open a list to choose from.
+    Pick(Kind),
+    /// Sign in to a provider, with one of its methods.
+    Login((ProviderId, Option<String>)),
     Act(UiAction),
 }
 
@@ -19,8 +25,10 @@ const fn spec(name: &'static str, args: &'static str, about: &'static str) -> Sp
     Spec { name, args, about }
 }
 
-const COMMANDS: [Spec; 8] = [
+const COMMANDS: [Spec; 10] = [
     spec("help", "", "Show commands and keys"),
+    spec("model", "[name]", "Choose the model to talk to"),
+    spec("login", "[provider] [method]", "Sign in to a provider"),
     spec("skills", "", "List skills from every harness"),
     spec("mcp", "", "List MCP servers from every harness"),
     spec("usage", "", "Show tokens and cost"),
@@ -53,6 +61,17 @@ pub fn parse(text: &str, skills: &[String]) -> Result<Command, String> {
     }
     match name {
         "help" => Ok(Command::Help),
+        "model" if args.is_empty() => Ok(Command::Pick(Kind::Model)),
+        "model" => Ok(Command::Act(UiAction::SetModel(args.into()))),
+        "login" if args.is_empty() => Ok(Command::Pick(Kind::Login)),
+        "login" => {
+            let mut words = args.split_whitespace();
+            let provider = words.next().unwrap_or_default();
+            match provider.parse() {
+                Ok(provider) => Ok(Command::Login((provider, words.next().map(Into::into)))),
+                Err(error) => Err(error.to_string()),
+            }
+        }
         "skills" | "mcp" | "usage" | "diff" => show(name),
         "undo" => Ok(Command::Act(UiAction::Undo)),
         "new" => Ok(Command::Act(UiAction::NewSession)),
@@ -79,6 +98,15 @@ pub struct Choice {
 pub fn complete(text: &str, skills: &[String]) -> Vec<Choice> {
     if !is_command(text) || text.contains('\n') {
         return Vec::new();
+    }
+    if let Some(typed) = text.strip_prefix("/login ") {
+        let fits = |id: &&ProviderId| id.id().starts_with(typed) && id.id() != typed;
+        let choice = |id: &ProviderId| Choice {
+            insert: format!("/login {id}"),
+            about: id.label().into(),
+            complete: true,
+        };
+        return ProviderId::ALL.iter().filter(fits).map(choice).collect();
     }
     names(&text[1..], skills)
 }
@@ -157,6 +185,16 @@ mod tests {
         for what in ["skills", "mcp", "usage", "diff"] {
             assert_eq!(act(&format!("/{what}")), UiAction::Show(what.into()));
         }
+        assert_eq!(parse("/model", &[]), Ok(Command::Pick(Kind::Model)));
+        assert_eq!(act("/model opus 5"), UiAction::SetModel("opus 5".into()));
+        assert_eq!(parse("/login", &[]), Ok(Command::Pick(Kind::Login)));
+        for (text, method) in [
+            ("/login kiro", None),
+            ("/login kiro device", Some("device".to_string())),
+        ] {
+            let want = Command::Login((ProviderId::Kiro, method));
+            assert_eq!(parse(text, &[]), Ok(want));
+        }
         assert_eq!(act("/undo"), UiAction::Undo);
         assert_eq!(act("/new"), UiAction::NewSession);
         assert_eq!(act("/quit "), UiAction::Quit);
@@ -172,6 +210,7 @@ mod tests {
             ("/nope", "unknown command /nope"),
             ("/", "unknown command /"),
             ("/mode yolo", "unknown command /mode"),
+            ("/login nobody", "unknown provider"),
             ("/crew", "unknown command /crew"),
             ("/undo everything", "takes no arguments"),
         ] {
@@ -198,7 +237,9 @@ mod tests {
     fn completion_offers_commands_skills_and_arguments() {
         assert_eq!(inserts("/").len(), COMMANDS.len() + 2);
         assert_eq!(inserts("/de"), ["/deploy "]);
-        for none in ["hi", "/help x", "/usr/bin", "/de\n"] {
+        assert_eq!(inserts("/login k"), ["/login kiro"]);
+        assert_eq!(inserts("/login ").len(), 4);
+        for none in ["/login kiro", "hi", "/help x", "/usr/bin", "/de\n"] {
             assert!(inserts(none).is_empty(), "{none}");
         }
     }

@@ -7,6 +7,7 @@ mod agents;
 mod command;
 mod composer;
 mod markdown;
+mod picker;
 mod render;
 mod state;
 mod terminal;
@@ -26,7 +27,10 @@ use std::{
 use anyhow::Result;
 use ratatui::{Terminal, backend::Backend, crossterm::event::Event};
 
-use crate::event::{EngineEvent, ModelInfo, UiAction};
+use crate::{
+    config::ProviderId,
+    event::{EngineEvent, ModelInfo, UiAction},
+};
 
 use state::App;
 
@@ -44,18 +48,30 @@ pub struct Boot {
     pub notices: Vec<String>,
 }
 
+/// Signs in to a provider on the real terminal.
+pub type Login<'a> = dyn FnMut(ProviderId, Option<&str>) -> Result<()> + 'a;
+
 /// Runs the interface until the user quits or the engine goes away.
-pub fn run(boot: Boot, events: &Receiver<EngineEvent>, actions: &Sender<UiAction>) -> Result<()> {
+pub fn run(
+    boot: Boot,
+    events: &Receiver<EngineEvent>,
+    actions: &Sender<UiAction>,
+    login: &mut Login<'_>,
+) -> Result<()> {
     terminal::with(|terminal, input, depth| {
         let app = App::new(boot, depth, Instant::now());
-        drive(terminal, input, app, events, actions)
+        drive(terminal, input, app, events, actions, login)
     })
 }
 
-/// Where key presses come from.
+/// The user's side of the terminal.
 trait Input {
     /// Waits up to `timeout` for the next one.
     fn next(&mut self, timeout: Duration) -> io::Result<Option<Event>>;
+
+    /// Gives the terminal back to the shell while `body` runs, waits until the user has read what
+    /// it printed, and takes the terminal again. Keys pressed meanwhile are dropped.
+    fn suspend(&mut self, body: &mut dyn FnMut()) -> io::Result<()>;
 }
 
 /// The longest the loop sleeps, and so the longest an engine event waits when nothing moves.
@@ -71,12 +87,16 @@ fn drive<B: Backend>(
     mut app: App,
     events: &Receiver<EngineEvent>,
     actions: &Sender<UiAction>,
+    login: &mut Login<'_>,
 ) -> Result<()>
 where
     B::Error: Error + Send + Sync + 'static,
 {
     // The engine hanging up is a normal way to end.
     let send = |out: Vec<UiAction>| out.into_iter().all(|action| actions.send(action).is_ok());
+    if !send(app.start()) {
+        return Ok(());
+    }
     let mut drawn: Option<Instant> = None;
     let mut dirty = true;
     let mut moving = false;
@@ -119,6 +139,15 @@ where
                 if !send(out) || app.quit {
                     return Ok(());
                 }
+            }
+            if let Some((provider, method)) = app.login.take() {
+                let mut result = Ok(());
+                input.suspend(&mut || result = login(provider, method.as_deref()))?;
+                terminal.clear()?;
+                if !send(app.signed_in(provider, result)) {
+                    return Ok(());
+                }
+                break;
             }
             next = input.next(Duration::ZERO)?;
         }
@@ -163,6 +192,13 @@ mod tests {
             }
             Ok(event)
         }
+
+        fn suspend(&mut self, body: &mut dyn FnMut()) -> io::Result<()> {
+            body();
+            // What was typed meanwhile is gone.
+            self.steps.pop_front();
+            Ok(())
+        }
     }
 
     fn keys(text: &str) -> Vec<Event> {
@@ -188,7 +224,10 @@ mod tests {
             hook,
         };
         let app = App::new(testing::boot(), theme::Depth::True, Instant::now());
-        let result = drive(&mut terminal, &mut input, app, events, actions);
+        let mut login = |provider: ProviderId, method: Option<&str>| {
+            anyhow::bail!("{provider} {method:?} said no")
+        };
+        let result = drive(&mut terminal, &mut input, app, events, actions, &mut login);
         (result, terminal.backend().to_string())
     }
 
@@ -217,6 +256,19 @@ mod tests {
         assert!(view.contains("hello there"), "{view}");
         let sent: Vec<_> = actions_rx.try_iter().collect();
         assert_eq!(sent, [UiAction::Prompt("hi".into()), UiAction::Quit]);
+    }
+
+    #[test]
+    fn signing_in_borrows_the_terminal_and_drops_what_was_typed() {
+        let (_events_tx, events) = channel();
+        let (actions, actions_rx) = channel();
+        let steps = vec![keys("/login kiro device\n/quit\n"), keys("hello"), vec![]];
+        let (result, view) = play(steps, &events, &actions, |_| {});
+        assert!(result.is_err());
+        assert!(view.contains("✗ kiro Some(\"device\") said no"), "{view}");
+        assert!(view.contains("❯ hello"), "{view}");
+        let sent: Vec<_> = actions_rx.try_iter().collect();
+        assert_eq!(sent, [UiAction::ListModels]);
     }
 
     #[test]
@@ -262,6 +314,10 @@ mod tests {
                 }
                 self.0.pop().ok_or_else(|| io::Error::other("over"))
             }
+
+            fn suspend(&mut self, _: &mut dyn FnMut()) -> io::Result<()> {
+                Ok(())
+            }
         }
         let (_events_tx, events) = channel();
         let (actions, _actions_rx) = channel();
@@ -275,7 +331,17 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let app = App::new(testing::boot(), theme::Depth::True, Instant::now());
         let mut input = Counting(steps, idle.clone());
-        assert!(drive(&mut terminal, &mut input, app, &events, &actions).is_err());
+        assert!(
+            drive(
+                &mut terminal,
+                &mut input,
+                app,
+                &events,
+                &actions,
+                &mut |_, _| Ok(())
+            )
+            .is_err()
+        );
         assert!(idle.get() > 30);
         assert!(terminal.get_frame().count() <= 3);
     }
@@ -288,7 +354,7 @@ mod tests {
         }
         let (_events_tx, events) = channel();
         let (actions, _actions_rx) = channel();
-        let error = run(testing::boot(), &events, &actions).unwrap_err();
+        let error = run(testing::boot(), &events, &actions, &mut |_, _| Ok(())).unwrap_err();
         assert!(error.to_string().contains("needs a terminal"));
     }
 }

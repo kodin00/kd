@@ -288,7 +288,9 @@ impl App<'_> {
         let engine = Engine::new(setup, sender)?;
         watch_signals(actions.clone())?;
         let worker = thread::spawn(move || engine.run(&inbox));
-        let shown = tui::run(boot, &events, &actions);
+        let shown = tui::run(boot, &events, &actions, &mut |provider, method| {
+            self.login(provider, method)
+        });
         // Workers clean up their worktrees before kd leaves. Both may already be gone.
         let _ = actions.send(UiAction::Quit);
         let _ = worker.join();

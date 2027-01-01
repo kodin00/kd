@@ -130,7 +130,14 @@ fn main() -> anyhow::Result<()> {
         kiro: Arc::clone(&signed_in),
     };
     let player = thread::spawn(move || player.serve());
-    let result = run(boot, &events_rx, &actions_tx);
+    let mut login = |provider: ProviderId, method: Option<&str>| {
+        println!("Handing over to {}, method {method:?}.", provider.label());
+        anyhow::ensure!(method != Some("fail"), "{} said no", provider.label());
+        println!("This is a demo, so you are signed in now.");
+        signed_in.store(true, Ordering::SeqCst);
+        Ok(())
+    };
+    let result = run(boot, &events_rx, &actions_tx, &mut login);
     drop((events_rx, actions_tx));
     let _ = player.join();
     result

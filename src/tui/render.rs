@@ -7,13 +7,13 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     text::{Line, Span},
-    widgets::{Clear, Widget},
 };
 
 use crate::event::{MAIN, Usage};
 
 use super::{
     agents,
+    command::Choice,
     state::{App, Item, Status},
     text::{Fold, clock, count, one_line, put, truncate, width, wrap},
     theme::{ERR, FG, MUTED, PURPLE, WARN, bold, ink, selected},
@@ -34,11 +34,13 @@ struct Areas {
     agents: Option<Rect>,
     queue: Rect,
     info: Rect,
+    /// Completions, or the list the user picks from.
+    panel: Rect,
     composer: Rect,
     status: Rect,
 }
 
-fn areas(app: &App, area: Rect, composer_rows: usize, info: bool) -> Areas {
+fn areas(app: &App, area: Rect, composer_rows: usize, info: bool, panel: usize) -> Areas {
     let h = area.height;
     let status = u16::from(h >= 3);
     let composer = (composer_rows.min(8) as u16).clamp(1, (h / 4).max(1));
@@ -51,7 +53,12 @@ fn areas(app: &App, area: Rect, composer_rows: usize, info: bool) -> Areas {
     } else {
         0
     };
-    let body = h.saturating_sub(above + queue + info + composer + below + status);
+    let fixed = above + queue + info + composer + below + status;
+    let panel = match (panel as u16).min(h.saturating_sub(fixed + above)) {
+        0 => 0,
+        rows => rows + above,
+    };
+    let body = h.saturating_sub(fixed + panel);
     let row = |y: u16, height: u16| Rect::new(area.x, area.y + y.min(h), area.width, height);
     let mut out = Areas {
         strip: row(0, 0),
@@ -59,7 +66,8 @@ fn areas(app: &App, area: Rect, composer_rows: usize, info: bool) -> Areas {
         agents: agents::place(app, row(0, body)),
         queue: row(body + above, queue),
         info: row(body + above + queue, info.min(1)),
-        composer: row(body + above + queue + info, composer.min(h)),
+        panel: row(body + above + queue + info, panel.saturating_sub(above)),
+        composer: row(body + above + queue + info + panel, composer.min(h)),
         status: row(h - status, status),
     };
     if out.agents.is_none() && app.lanes.len() > 1 && body >= 4 {
@@ -76,7 +84,12 @@ pub fn render(app: &App, frame: &mut Frame, now: Instant) {
     let room = usize::from(area.width).saturating_sub(4);
     let (rows, cursor) = app.composer.layout(room);
     let info = info_line(app, now);
-    let at = areas(app, area, rows.len(), info.is_some());
+    let choices = app.popup();
+    let panel = match &app.picker {
+        Some(picker) => picker.height(&app.offers),
+        None => choices.len().min(MAX_POPUP),
+    };
+    let at = areas(app, area, rows.len(), info.is_some(), panel);
     let buf = frame.buffer_mut();
 
     if at.strip.height > 0 {
@@ -107,8 +120,18 @@ pub fn render(app: &App, frame: &mut Frame, now: Instant) {
     if let Some(line) = info {
         put(buf, at.info, at.info.x + 1, at.info.y, &line);
     }
-    let cursor = composer(app, at.composer, buf, &rows, cursor);
-    popup(app, at.composer, buf);
+    let mut cursor = composer(app, at.composer, buf, &rows, cursor);
+    let panel = Rect::new(
+        at.panel.x + 1.min(at.panel.width),
+        at.panel.y,
+        at.panel.width.saturating_sub(2),
+        at.panel.height,
+    );
+    if let Some(picker) = &app.picker {
+        cursor = (panel.area() > 0).then(|| picker.draw(app, panel, buf, spinner(app, now)));
+    } else {
+        popup(app, &choices, panel, buf);
+    }
     status(app, at.status, buf);
     app.depth.apply(buf);
     if let Some(cursor) = cursor {
@@ -140,12 +163,16 @@ fn welcome(app: &App, area: Rect, buf: &mut Buffer) {
         }
     }
     lines.push(quiet(
-        "Type a prompt and press Enter. / lists the commands.",
+        "/model switches the model, /login signs in, / lists the rest.",
     ));
     lines.push(quiet("Agents run with full access and never ask."));
     for (y, line) in (area.y..area.bottom()).zip(&lines) {
         put(buf, area, area.x + 1, y, line);
     }
+}
+
+fn spinner(app: &App, now: Instant) -> &'static str {
+    SPINNER[(app.clock(now).as_millis() / 90) as usize % SPINNER.len()]
 }
 
 /// One line above the composer: an error, the quit warning, the worker on screen or the turn.
@@ -169,8 +196,7 @@ fn info_line(app: &App, now: Instant) -> Option<Line<'static>> {
     };
     let mut spans = Vec::new();
     if working {
-        let frame = (app.clock(now).as_millis() / 90) as usize % SPINNER.len();
-        spans.push(Span::styled(format!("{} ", SPINNER[frame]), ink(PURPLE)));
+        spans.push(Span::styled(format!("{} ", spinner(app, now)), ink(PURPLE)));
     }
     spans.push(Span::styled(text, ink(FG)));
     let time = clock(lane.elapsed(now));
@@ -211,20 +237,9 @@ fn composer(
     text.contains(at.into()).then_some(at)
 }
 
-/// Completions, floating over the conversation.
-fn popup(app: &App, composer: Rect, buf: &mut Buffer) {
-    let choices = app.popup();
-    let rows = choices.len().min(MAX_POPUP).min(composer.y.into());
-    if rows == 0 {
-        return;
-    }
-    let area = Rect::new(
-        composer.x + 1.min(composer.width),
-        composer.y - rows as u16,
-        composer.width.saturating_sub(2).min(72),
-        rows as u16,
-    );
-    Clear.render(area, buf);
+/// Completions for the slash command being typed.
+fn popup(app: &App, choices: &[Choice], area: Rect, buf: &mut Buffer) {
+    let rows = usize::from(area.height);
     let names = choices.iter().map(|c| width(&c.insert)).max().unwrap_or(0);
     let names = names.min(28);
     let first = (app.picked + 1).saturating_sub(rows);
@@ -354,6 +369,13 @@ mod tests {
         for text in ["a", "b", "c", "d"] {
             send(&mut app, text, now);
         }
+        for list in ["/model", "/login"] {
+            send(&mut app, list, now);
+            for (w, h) in sizes() {
+                screen(&app, w, h, now);
+            }
+            press(&mut app, KeyCode::Esc, now);
+        }
         for text in ["/", "日本語\nmore\nlines", "/wat"] {
             app.composer.set(text);
             for (w, h) in sizes() {
@@ -471,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn completions_float_above_the_composer() {
+    fn completions_sit_above_the_composer() {
         let (mut app, now) = app();
         type_text(&mut app, "/", now);
         press(&mut app, KeyCode::Up, now);
@@ -506,7 +528,7 @@ mod tests {
             "Claude Opus 5.6",
             "full access",
             "! boot warning",
-            "press Enter",
+            "/model switches",
         ] {
             assert!(text.contains(part), "{part}\n{text}");
         }
