@@ -1,0 +1,8 @@
+# One file decides the toolchain. Exact versions only; `mise.lock` holds the checksums.
+min_version = "2026.12.17"
+
+[settings]
+lockfile = true
+
+[tools]
+rust = { version = "1.100.1", profile = "minimal", components = "clippy,rustfmt,llvm-tools-preview" }
