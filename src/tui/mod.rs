@@ -3,7 +3,7 @@
 mod command;
 mod composer;
 mod markdown;
-mod text;
+pub mod text;
 mod theme;
 
 use std::sync::mpsc::{Receiver, Sender};
