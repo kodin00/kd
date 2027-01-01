@@ -132,6 +132,17 @@ fn loose_action(line: &str) -> Option<&'static str> {
     None
 }
 
+/// Lines that name the floating version. `make_latest`, a release setting, is another word.
+fn floating_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| {
+            line.to_ascii_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|word| word == "latest")
+        })
+        .collect()
+}
+
 #[test]
 fn cargo_dependencies_are_exact() {
     let manifests: Vec<_> = files(root())
@@ -325,4 +336,44 @@ fn workflows_start_with_no_rights() {
             "{name}: a checkout must not leave its token behind"
         );
     }
+}
+
+#[test]
+fn nothing_floats() {
+    let mut paths = workflows();
+    paths.extend(files(&root().join("scripts")));
+    paths.extend(files(&root().join(".githooks")));
+    paths.extend(["install.sh", "mise.toml", "rust-toolchain.toml"].map(|name| root().join(name)));
+    for path in paths {
+        assert_eq!(
+            floating_lines(&read(&path)),
+            Vec::<&str>::new(),
+            "name the version in {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn floating_versions_are_found() {
+    let text =
+        "runs-on: ubuntu-latest\nurl/releases/latest/download\nV=Latest\nmake_latest: true\nlater";
+    assert_eq!(
+        floating_lines(text),
+        [
+            "runs-on: ubuntu-latest",
+            "url/releases/latest/download",
+            "V=Latest"
+        ]
+    );
+}
+
+#[test]
+fn installer_asks_for_this_version() {
+    let manifest = read_toml("Cargo.toml");
+    let version = manifest["package"]["version"].as_str().unwrap();
+    assert!(
+        read("install.sh").contains(&format!("\nDEFAULT_VERSION=v{version}\n")),
+        "DEFAULT_VERSION in install.sh is not v{version}"
+    );
 }
