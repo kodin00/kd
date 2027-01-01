@@ -255,14 +255,31 @@ fn codex_definitions(paths: &Paths, warnings: &mut Vec<String>) -> Vec<Definitio
     definitions(&config["mcp_servers"], CODEX, warnings)
 }
 
-fn claude_definitions(paths: &Paths, warnings: &mut Vec<String>) -> Vec<Definition> {
-    // Claude Code keeps this file next to the default directory but inside a custom one.
+/// Claude Code keeps this file next to the default directory but inside a custom one.
+fn claude_config(paths: &Paths, warnings: &mut Vec<String>) -> Value {
     let file = if paths.claude == paths.home.join(".claude") {
         paths.home.join(".claude.json")
     } else {
         paths.claude.join(".claude.json")
     };
-    let config = read(&file, MAX_USER_BYTES, parse_json, warnings);
+    read(&file, MAX_USER_BYTES, parse_json, warnings)
+}
+
+/// Whether the user accepted Claude Code's own trust question for this project.
+#[must_use]
+pub fn claude_trusts(paths: &Paths) -> bool {
+    let projects = claude_config(paths, &mut Vec::new())["projects"].take();
+    let project = paths.project.canonicalize();
+    let project = project.as_ref().unwrap_or(&paths.project);
+    // In the home directory `.claude` is the user's own.
+    *project == paths.home
+        || project
+            .ancestors()
+            .any(|dir| projects[&*dir.to_string_lossy()]["hasTrustDialogAccepted"] == true)
+}
+
+fn claude_definitions(paths: &Paths, warnings: &mut Vec<String>) -> Vec<Definition> {
+    let config = claude_config(paths, warnings);
     let real = paths.project.canonicalize().ok();
     let project = [Some(&paths.project), real.as_ref()]
         .into_iter()
@@ -483,6 +500,24 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn trust_in_claude_code_covers_everything_below() {
+        let (_dir, paths) = sandbox();
+        assert!(!claude_trusts(&paths));
+        let trust = |dir: &Path, accepted: bool| {
+            let dir = dir.canonicalize().unwrap();
+            let config =
+                json!({"projects": {dir.to_string_lossy(): {"hasTrustDialogAccepted": accepted}}});
+            write(&paths.home.join(".claude.json"), &config.to_string());
+            claude_trusts(&paths)
+        };
+        fs::create_dir_all(&paths.project).unwrap();
+        assert!(!trust(&paths.project, false));
+        assert!(trust(&paths.project, true));
+        assert!(trust(paths.project.parent().unwrap(), true));
+        assert!(!trust(&paths.home, true));
     }
 
     #[test]

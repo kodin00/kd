@@ -87,6 +87,7 @@ impl App<'_> {
             spent: 0.0,
             mcp: Vec::new(),
             socket: None,
+            trusted: false,
             project: self.paths.project.clone(),
             kd: self.kd.clone(),
             scratch: scratch.path().to_path_buf(),

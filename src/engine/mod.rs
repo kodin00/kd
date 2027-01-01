@@ -130,6 +130,7 @@ impl Shared {
             },
             model: role.model.clone(),
             effort: role.effort.clone(),
+            trusted: catalog::claude_trusts(&self.paths),
             project: self.paths.project.clone(),
             instructions,
             resume: None,

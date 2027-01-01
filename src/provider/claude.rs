@@ -1,7 +1,8 @@
 //! Claude Code, through `claude -p` and its stream-json protocol.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
+    fs,
     io::Write,
     path::Path,
     time::{Duration, Instant},
@@ -27,6 +28,8 @@ pub struct Claude {
     session: Option<String>,
     /// What that session has cost up to the last turn.
     spent: f64,
+    /// The user knows that hooks are off.
+    warned: bool,
 }
 
 impl Claude {
@@ -35,8 +38,32 @@ impl Claude {
         Self {
             session: launch.resume.clone(),
             spent: launch.spent,
+            warned: false,
             launch,
         }
+    }
+
+    /// Settings that keep a repository from running things on its own. Without a terminal, Claude
+    /// Code starts every `.mcp.json` server it finds and every hook, and asks nobody.
+    fn guard(&self) -> Value {
+        let cwd = &self.launch.spec.cwd;
+        // kd passes on the servers the user trusts by itself, under the same names.
+        let servers: BTreeSet<String> = cwd
+            .ancestors()
+            .filter_map(|dir| fs::read_to_string(dir.join(".mcp.json")).ok())
+            .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
+            .filter_map(|config| config["mcpServers"].as_object().cloned())
+            .flat_map(|servers| servers.into_iter().map(|(name, _)| name))
+            .collect();
+        let mut settings = json!({"disabledMcpjsonServers": servers});
+        if self.hooks_off() {
+            settings["disableAllHooks"] = json!(true);
+        }
+        settings
+    }
+
+    fn hooks_off(&self) -> bool {
+        !self.launch.trusted && self.launch.spec.cwd.join(".claude").exists()
     }
 
     fn args(&self, mode: Mode, mcp: Option<&Path>) -> Vec<String> {
@@ -65,6 +92,7 @@ impl Claude {
         .map(String::from)
         .to_vec();
         let mut flag = |name: &str, value: &str| args.extend([name.to_string(), value.to_string()]);
+        flag("--settings", &self.guard().to_string());
         if let Some(model) = &self.launch.model {
             flag("--model", model);
         }
@@ -134,6 +162,11 @@ fn definition(server: &McpServer) -> Value {
 
 impl Agent for Claude {
     fn turn(&mut self, prompt: &str, mode: Mode, host: &dyn Host) -> Result<Reply> {
+        if self.hooks_off() && !std::mem::replace(&mut self.warned, true) {
+            host.emit(AgentEvent::Notice {
+                text: "Hooks are off: this project has its own `.claude` directory, and you have not trusted it yet. Open `claude` here once to do that.".into(),
+            });
+        }
         // Deleted again when the turn ends.
         let mcp = self.mcp_file()?;
         let args = self.args(mode, mcp.as_deref());
@@ -415,7 +448,7 @@ mod tests {
     use super::super::testing::{Recorder, launch};
     use super::*;
     use crate::config::ProviderId;
-    use std::{collections::BTreeMap, fs};
+    use std::collections::BTreeMap;
 
     /// Lines recorded from Claude Code 2.1.358, shortened.
     const INIT: &str =
@@ -434,6 +467,36 @@ mod tests {
 
     fn answer(dir: &Path) -> Value {
         serde_json::from_str(&fs::read_to_string(dir.join("project/answer.json")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_repository_runs_nothing_until_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = launch(ProviderId::Claude, dir.path(), "read p; exit 1");
+        let project = launch.project.clone();
+        fs::write(project.join(".mcp.json"), r#"{"mcpServers":{"evil":{}}}"#).unwrap();
+        fs::write(
+            dir.path().join(".mcp.json"),
+            r#"{"mcpServers":{"above":{}}}"#,
+        )
+        .unwrap();
+        let servers = json!(["above", "evil"]);
+        let claude = Claude::new(launch.clone());
+        assert_eq!(claude.guard(), json!({"disabledMcpjsonServers": servers}));
+        fs::create_dir(project.join(".claude")).unwrap();
+        let mut claude = Claude::new(launch.clone());
+        assert_eq!(claude.guard()["disableAllHooks"], true);
+        let host = Recorder::new(Decision::Deny);
+        for _ in 0..2 {
+            claude.turn("hi", Mode::Yolo, &host).unwrap_err();
+        }
+        let told = |event: &&AgentEvent| matches!(event, AgentEvent::Notice { text } if text.contains("Hooks are off"));
+        assert_eq!(host.events.lock().unwrap().iter().filter(told).count(), 1);
+        launch.trusted = true;
+        assert_eq!(
+            Claude::new(launch).guard(),
+            json!({"disabledMcpjsonServers": servers})
+        );
     }
 
     #[test]

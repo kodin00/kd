@@ -60,6 +60,8 @@ pub struct Launch {
     pub mcp: Vec<McpServer>,
     /// Socket of kd's own MCP server.
     pub socket: Option<PathBuf>,
+    /// Whether the user trusts what the project ships, as Claude Code remembers it.
+    pub trusted: bool,
     /// The user's project. The working directory may be a worktree of it.
     pub project: PathBuf,
     /// This kd executable, which providers run as the MCP bridge.
@@ -241,6 +243,7 @@ pub mod testing {
             spent: 0.0,
             mcp: Vec::new(),
             socket: None,
+            trusted: false,
             project,
             kd: "/opt/kd".into(),
             scratch: dir.to_path_buf(),
