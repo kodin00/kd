@@ -98,3 +98,7 @@ run = '''cargo llvm-cov --locked --fail-under-lines 90 --ignore-filename-regex '
 [tasks.audit]
 description = "Advisories, licences and crate sources"
 run = "cargo deny --locked check"
+
+[tasks.build]
+description = "Release build"
+run = "cargo build --release --locked"
