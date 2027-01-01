@@ -18,8 +18,12 @@ pub const RULE: Color = Color::Rgb(64, 64, 64);
 pub const PURPLE: Color = Color::Rgb(91, 33, 182);
 /// The same accent where it is text, light enough to read on black.
 pub const LILAC: Color = Color::Rgb(139, 92, 246);
+/// Done.
+pub const OK: Color = Color::Rgb(34, 197, 94);
 /// Needs attention.
 pub const WARN: Color = Color::Rgb(245, 158, 11);
+/// Failed.
+pub const ERR: Color = Color::Rgb(239, 68, 68);
 
 /// One truecolor value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

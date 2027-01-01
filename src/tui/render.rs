@@ -127,7 +127,7 @@ pub fn render(app: &App, frame: &mut Frame, now: Instant) {
             at.body.width.saturating_sub(2),
             at.body.height - 2 * air,
         );
-        transcript::draw(app, app.focused(), pane, buf, now);
+        transcript::draw(app, app.focused(), pane, buf);
     }
     if at.board.width > 0 {
         board::draw(app, at.board, buf, now);

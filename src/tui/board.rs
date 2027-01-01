@@ -15,7 +15,7 @@ use super::{
     splash::{gradient, kawung},
     state::{App, Item, Lane, Status, parse_spec},
     text::{clock, count, one_line, put, truncate, width},
-    theme::{Rgb, Theme, chip, glyph, ink},
+    theme::{ERR, MUTED, OK, Rgb, chip, glyph, ink},
 };
 
 const CARD: u16 = 5;
@@ -94,7 +94,7 @@ pub fn activity(lane: &Lane) -> String {
         Some(Item::Sent { role, .. }) => format!("◢◤ sent {role}"),
         Some(Item::Back { role, .. }) => format!("{role} reported back"),
         Some(Item::Error(text)) => tail(text),
-        Some(Item::Task(title)) => title.clone(),
+        Some(Item::User(title)) if lane.id != MANDOR => title.clone(),
         Some(Item::User(_) | Item::Notice(_) | Item::TurnEnd(_)) | None => String::new(),
     }
 }
@@ -122,17 +122,17 @@ fn mark(app: &App, lane: &Lane, now: Instant) -> Span<'static> {
     match lane.status {
         Status::Idle => Span::styled("○", ink(theme.faint)),
         Status::Working => Span::styled(spinner(app, now), ink(theme.provider(lane.provider))),
-        Status::Closed(status) => verdict(status, theme),
+        Status::Closed(status) => verdict(status),
     }
 }
 
 /// The mark for how a lane ended.
 #[must_use]
-pub fn verdict(status: LaneStatus, theme: &Theme) -> Span<'static> {
+pub fn verdict(status: LaneStatus) -> Span<'static> {
     match status {
-        LaneStatus::Running | LaneStatus::Done => Span::styled("✓", ink(theme.ok)),
-        LaneStatus::Failed => Span::styled("✗", ink(theme.err)),
-        LaneStatus::Cancelled => Span::styled("■", ink(theme.muted)),
+        LaneStatus::Running | LaneStatus::Done => Span::styled("✓", ink(OK)),
+        LaneStatus::Failed => Span::styled("✗", ink(ERR)),
+        LaneStatus::Cancelled => Span::styled("■", ink(MUTED)),
     }
 }
 

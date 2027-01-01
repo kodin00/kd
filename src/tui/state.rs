@@ -52,9 +52,8 @@ pub const fn readable(area: Rect) -> bool {
 /// sequence can arrive split over two deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
+    /// What the user asked, or the job a worker was handed.
     User(String),
-    /// The job a worker was handed.
-    Task(String),
     Text(String),
     Thought(String),
     Tool {
@@ -70,14 +69,12 @@ pub enum Item {
     /// A worker was sent off.
     Sent {
         role: String,
-        provider: ProviderId,
-        model: Option<String>,
+        seat: String,
         title: String,
     },
     /// A worker came back.
     Back {
         role: String,
-        provider: ProviderId,
         status: LaneStatus,
         took: Duration,
         summary: String,
@@ -89,7 +86,6 @@ pub enum Item {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheKey {
     pub width: usize,
-    pub theme: &'static str,
     pub thoughts: bool,
 }
 
@@ -170,6 +166,15 @@ impl Lane {
         {
             self.provider = provider;
             self.model = model;
+        }
+    }
+
+    /// Who sits here, as `provider:model`.
+    #[must_use]
+    pub fn seat(&self) -> String {
+        match &self.model {
+            Some(model) => format!("{}:{model}", self.provider),
+            None => self.provider.to_string(),
         }
     }
 
@@ -589,14 +594,6 @@ impl App {
         now: Instant,
     ) {
         let (role, title, model) = (one_line(role), one_line(title), model.map(one_line));
-        if id != MANDOR {
-            self.mandor_mut().push(Item::Sent {
-                role: role.clone(),
-                provider,
-                model: model.clone(),
-                title: title.clone(),
-            });
-        }
         let at = match self.lanes.iter().position(|lane| lane.id == id) {
             Some(at) => at,
             None => {
@@ -610,7 +607,9 @@ impl App {
         lane.title.clone_from(&title);
         lane.start(now);
         if id != MANDOR {
-            lane.push(Item::Task(title));
+            lane.push(Item::User(title.clone()));
+            let (role, seat) = (lane.role.clone(), lane.seat());
+            self.mandor_mut().push(Item::Sent { role, seat, title });
         }
     }
 
@@ -625,7 +624,6 @@ impl App {
         }
         let item = Item::Back {
             role: lane.role.clone(),
-            provider: lane.provider,
             status,
             took: lane.elapsed(now),
             summary,
