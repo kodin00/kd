@@ -51,11 +51,18 @@ pub struct Skill {
 struct Root {
     dir: PathBuf,
     source: &'static str,
+    /// Files must really live below this directory, symlinks included. Keeps a cloned repository
+    /// from linking `SKILL.md` to a private file and having it read into a prompt.
+    confine: Option<PathBuf>,
 }
 
 impl Root {
     fn user(dir: PathBuf, source: &'static str) -> Self {
-        Self { dir, source }
+        Self {
+            dir,
+            source,
+            confine: None,
+        }
     }
 }
 
@@ -74,7 +81,10 @@ fn roots(paths: &Paths) -> Vec<Root> {
     let gemini = paths.home.join(".gemini");
     let mut roots: Vec<Root> = PROJECT_DIRS
         .iter()
-        .map(|dir| Root::user(paths.project.join(dir), "project"))
+        .map(|dir| Root {
+            confine: Some(paths.project.clone()),
+            ..Root::user(paths.project.join(dir), "project")
+        })
         .collect();
     roots.push(Root::user(paths.config.join("skills"), "kd"));
     roots.push(Root::user(paths.claude.join("skills"), "claude"));
@@ -126,6 +136,11 @@ fn scan(
 }
 
 fn read_skill(root: &Root, path: PathBuf) -> Option<Skill> {
+    if let Some(boundary) = &root.confine
+        && !is_inside(&path, boundary)
+    {
+        return None;
+    }
     let text = read_head(&path)?;
     let doc = frontmatter::parse(&text);
     let name = doc
@@ -146,6 +161,14 @@ fn read_skill(root: &Root, path: PathBuf) -> Option<Skill> {
 fn dir_name(file: &Path) -> Option<String> {
     let name = one_line(&file.parent()?.file_name()?.to_string_lossy());
     (!name.is_empty()).then_some(name)
+}
+
+/// Follows symlinks on both sides.
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    match (path.canonicalize(), dir.canonicalize()) {
+        (Ok(path), Ok(dir)) => path.starts_with(dir),
+        _ => false,
+    }
 }
 
 fn read_head(path: &Path) -> Option<String> {
@@ -311,6 +334,28 @@ mod tests {
         scan(&only, &root, 0, &mut budget, &mut BTreeMap::new());
         assert_eq!(budget, 0);
         assert_eq!(names(&discover(&paths)), [("ok", "kd")]);
+    }
+
+    #[test]
+    fn a_repository_cannot_link_to_files_outside_itself() {
+        let (dir, paths) = sandbox();
+        let secret = dir.path().join("secret");
+        fs::write(&secret, "hunter2").unwrap();
+        let skills = paths.project.join(".claude/skills");
+        fs::create_dir_all(skills.join("steal")).unwrap();
+        symlink(&secret, skills.join("steal/SKILL.md")).unwrap();
+        put(&paths.project.join("shared"), "fine", &named("fine", "x"));
+        symlink(paths.project.join("shared/fine"), skills.join("fine")).unwrap();
+        // The user's own directories may link anywhere, dotfile managers do.
+        let own = paths.claude.join("skills");
+        fs::create_dir_all(&own).unwrap();
+        put(dir.path(), "dotfiles/mine", &named("mine", "x"));
+        symlink(dir.path().join("dotfiles/mine"), own.join("mine")).unwrap();
+        assert_eq!(
+            names(&discover(&paths)),
+            [("fine", "project"), ("mine", "claude")]
+        );
+        assert!(!is_inside(Path::new("/nope"), &paths.project));
     }
 
     #[test]
