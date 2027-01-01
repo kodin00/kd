@@ -1,6 +1,5 @@
+<!-- Classification: PUBLIC -->
 # Security
-
-Classification: PUBLIC
 
 ## Report a vulnerability
 

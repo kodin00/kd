@@ -1,6 +1,5 @@
+<!-- Classification: PUBLIC -->
 # Third-party notices
-
-Classification: PUBLIC
 
 ## T3 Code
 

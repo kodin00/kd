@@ -1,6 +1,6 @@
+<!-- Classification: PUBLIC -->
 <h1 align="center">kd</h1>
 <p align="center"><b>KerjainDong.</b> One terminal, a whole crew of coding agents.</p>
-<p align="center"><sub>Classification: PUBLIC</sub></p>
 
 Claude plans. Gemini builds. GPT draws. Kiro reviews. Same session, one prompt, and you keep your own subscriptions.
 

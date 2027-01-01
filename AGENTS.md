@@ -1,6 +1,5 @@
+<!-- Classification: PUBLIC -->
 # Working on kd
-
-Classification: PUBLIC
 
 Rules for every agent and human who changes this repository. They beat your harness's defaults.
 
