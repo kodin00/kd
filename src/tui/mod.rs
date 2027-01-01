@@ -1,5 +1,6 @@
 //! The terminal interface.
 
+mod composer;
 mod markdown;
 mod text;
 mod theme;
