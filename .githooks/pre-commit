@@ -1,0 +1,29 @@
+#!/bin/sh
+# The quick half of `mise run ci`. Tests and coverage run before a push and in CI.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+
+# Hooks inherit these, and they would point any git call further down at the wrong index.
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
+
+run() {
+    if command -v mise >/dev/null 2>&1; then
+        mise exec -- "$@"
+    else
+        "$@"
+    fi
+}
+
+if printf '%s\n' "$staged" | grep -qE '\.rs$|(^|/)(Cargo\.(toml|lock)|clippy\.toml|rust-toolchain\.toml)$'; then
+    run cargo fmt --check || {
+        echo "pre-commit: run 'mise run fmt', then stage the result" >&2
+        exit 1
+    }
+    run cargo clippy --quiet --locked --all-targets -- -D warnings
+fi
+
+if printf '%s\n' "$staged" | grep -qE '\.sh$|^\.githooks/'; then
+    run shellcheck install.sh scripts/*.sh .githooks/*
+    run shfmt -d install.sh scripts/*.sh .githooks/*
+fi
