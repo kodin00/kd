@@ -96,6 +96,8 @@ impl Spec {
 /// Starts a command, waiting out the moment where its file is still being written. The vendor CLIs
 /// update themselves in place, so this does happen.
 pub fn start(command: &mut Command) -> std::io::Result<Child> {
+    #[cfg(test)]
+    tests::survive_closed_pipes();
     for _ in 0..40 {
         match command.spawn() {
             Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
@@ -306,6 +308,15 @@ mod tests {
                 Next::Closed => panic!("closed: {}", child.stderr_tail()),
             }
         }
+    }
+
+    /// The test harness, unlike a normal program, dies when it writes to a child that is gone.
+    pub(super) fn survive_closed_pipes() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let seen = Arc::new(AtomicBool::new(false));
+            signal_hook::flag::register(signal_hook::consts::SIGPIPE, seen).unwrap();
+        });
     }
 
     #[test]
