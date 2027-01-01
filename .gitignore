@@ -1,4 +1,5 @@
 /target
+/dist
 /coverage
 lcov.info
 # kd runtime state inside a project
