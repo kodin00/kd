@@ -21,7 +21,7 @@ use std::{
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-const VERSION: &str = "v0.1.0";
+const VERSION: &str = "v0.2.0";
 const LINUX_X64: &str = "x86_64-unknown-linux-musl";
 
 /// What the script needs from the system. Compilers and package managers are left out, so each

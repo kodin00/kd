@@ -6,7 +6,7 @@
 # It downloads a pinned release, checks its SHA-256 and puts one file in place. It never uses
 # sudo and never edits your shell config. With no release for this machine it builds from source.
 #
-#   KD_VERSION       release to install, like v0.1.0
+#   KD_VERSION       release to install, like v0.2.0
 #   KD_INSTALL_DIR   where the binary goes, ~/.local/bin by default
 #   NO_COLOR         plain output
 #
@@ -16,7 +16,7 @@
 
 set -eu
 
-DEFAULT_VERSION=v0.1.0
+DEFAULT_VERSION=v0.2.0
 DEFAULT_RELEASE_BASE=https://github.com/kodin00/kd/releases/download
 DEFAULT_REPO_URL=https://github.com/kodin00/kd.git
 
