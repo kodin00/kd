@@ -3,6 +3,7 @@
 mod command;
 mod composer;
 mod markdown;
+mod splash;
 mod state;
 #[cfg(test)]
 mod testing;
