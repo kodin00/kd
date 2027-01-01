@@ -49,7 +49,10 @@ pub const fn methods(id: ProviderId) -> &'static [(&'static str, &'static [&'sta
             ("sso", &["auth", "login", "--sso"]),
         ],
         ProviderId::Antigravity => &[("google", &["acp", "--login"])],
-        ProviderId::Kiro => &[("browser", &["login"])],
+        ProviderId::Kiro => &[
+            ("browser", &["login"]),
+            ("device", &["login", "--use-device-flow"]),
+        ],
         ProviderId::Codex => &[
             ("chatgpt", &["login"]),
             ("device", &["login", "--device-auth"]),
