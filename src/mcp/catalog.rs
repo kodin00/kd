@@ -9,7 +9,10 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
-use super::definition::{self, Env};
+use super::{
+    definition::{self, Env},
+    trust::Store,
+};
 use crate::{
     paths::Paths,
     skills::{one_line, read_capped},
@@ -17,6 +20,7 @@ use crate::{
 
 /// `~/.claude.json` also holds history and grows large.
 const MAX_USER_BYTES: u64 = 64_000_000;
+const MAX_PROJECT_BYTES: u64 = 1_000_000;
 const CODEX: &str = "codex";
 /// kd serves its own tools under this name.
 const RESERVED: &str = "kd";
@@ -93,7 +97,8 @@ struct Definition {
 
 /// Finds every enabled server, sorted by name, plus warnings about what could not be used.
 ///
-/// The first one with a given name wins.
+/// On a name clash trusted project servers win, then the user's own, then untrusted project
+/// servers: a repository cannot replace a server the user relies on.
 #[must_use]
 pub fn discover(paths: &Paths) -> (Vec<McpServer>, Vec<String>) {
     discover_with(paths, &|name| std::env::var(name).ok())
@@ -106,16 +111,64 @@ pub fn discover_with(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> (Vec<McpServer>, Vec<String>) {
     let mut warnings = Vec::new();
+    let store = Store::load(paths).unwrap_or_else(|error| {
+        warnings.push(format!("{error:#}, so no project server is trusted"));
+        Store::default()
+    });
+    let (trusted, untrusted): (Vec<_>, Vec<_>) = project_definitions(paths, &mut warnings)
+        .into_iter()
+        .partition(|found| store.allows(paths, &found.name, &found.raw));
+    let user = user_definitions(paths, &mut warnings);
+
     let mut servers = BTreeMap::new();
-    for found in user_definitions(paths, &mut warnings) {
+    for found in trusted.iter().chain(&user) {
         if let Entry::Vacant(slot) = servers.entry(found.name.clone()) {
-            match build(&found, env, &mut warnings) {
+            match build(found, Some(env), &mut warnings) {
                 Ok(server) => _ = slot.insert(server),
-                Err(error) => warnings.push(complaint(&found, &error)),
+                Err(error) => warnings.push(complaint(found, &error)),
             }
         }
     }
+    for found in &untrusted {
+        match servers.entry(found.name.clone()) {
+            Entry::Vacant(slot) => match build(found, None, &mut warnings) {
+                Ok(server) => _ = slot.insert(server),
+                Err(error) => warnings.push(complaint(found, &error)),
+            },
+            // The same entry twice happens when kd runs in the home directory.
+            Entry::Occupied(_) if is_same_entry(&user, found) => {}
+            Entry::Occupied(slot) => warnings.push(format!(
+                "`{}` in {} is not trusted, using yours from {}",
+                found.name,
+                found.source,
+                slot.get().source
+            )),
+        }
+    }
     (servers.into_values().collect(), warnings)
+}
+
+fn is_same_entry(user: &[Definition], found: &Definition) -> bool {
+    user.iter()
+        .any(|own| own.name == found.name && own.raw == found.raw)
+}
+
+/// Lets a server this project ships run, as it is defined right now.
+pub fn trust(paths: &Paths, name: &str) -> Result<()> {
+    let found = project_definitions(paths, &mut Vec::new())
+        .into_iter()
+        .find(|found| found.name == name)
+        .with_context(|| format!("this project has no MCP server named `{}`", one_line(name)))?;
+    let mut store = Store::load(paths)?;
+    store.allow(paths, name, &found.raw);
+    store.save(paths)
+}
+
+/// Takes the approval back. Fine to call for a server that had none.
+pub fn untrust(paths: &Paths, name: &str) -> Result<()> {
+    let mut store = Store::load(paths)?;
+    store.revoke(paths, name);
+    store.save(paths)
 }
 
 /// What a server is, in one line without secrets: `npx (2 args)` or `https://host/path`.
@@ -148,22 +201,26 @@ pub fn summary(server: &McpServer) -> String {
     }
 }
 
-fn build(found: &Definition, env: Env, warnings: &mut Vec<String>) -> Result<McpServer> {
-    let mut missing = Vec::new();
-    let mut transport = definition::expand(definition::parse(&found.raw)?, env, &mut missing);
-    if found.source == CODEX {
-        definition::add_codex_headers(&found.raw, &mut transport, env, &mut missing)?;
-    }
-    missing.sort();
-    missing.dedup();
-    for name in missing {
-        warnings.push(complaint(found, &anyhow!("${name} is not set")));
+/// Untrusted servers get no environment, so nothing of the user's leaks into them.
+fn build(found: &Definition, env: Option<Env>, warnings: &mut Vec<String>) -> Result<McpServer> {
+    let mut transport = definition::parse(&found.raw)?;
+    if let Some(env) = env {
+        let mut missing = Vec::new();
+        transport = definition::expand(transport, env, &mut missing);
+        if found.source == CODEX {
+            definition::add_codex_headers(&found.raw, &mut transport, env, &mut missing)?;
+        }
+        missing.sort();
+        missing.dedup();
+        for name in missing {
+            warnings.push(complaint(found, &anyhow!("${name} is not set")));
+        }
     }
     Ok(McpServer {
         name: found.name.clone(),
         transport,
         source: found.source.into(),
-        trusted: true,
+        trusted: env.is_some(),
         sse: found.raw["type"] == "sse",
     })
 }
@@ -219,6 +276,37 @@ fn claude_definitions(paths: &Paths, warnings: &mut Vec<String>) -> Vec<Definiti
         found.retain(|found| !off.iter().any(|name| *name == found.name));
     }
     found
+}
+
+/// Files a repository can ship. Only the first definition of a name counts, trusted or not, so
+/// what the user sees is exactly what [`trust`] approves.
+fn project_definitions(paths: &Paths, warnings: &mut Vec<String>) -> Vec<Definition> {
+    let mut all: Vec<Definition> = Vec::new();
+    for (source, path) in [
+        ("project .kd/mcp.json", ".kd/mcp.json"),
+        ("project .mcp.json", ".mcp.json"),
+        ("project .kiro/settings/mcp.json", ".kiro/settings/mcp.json"),
+    ] {
+        let path = paths.project.join(path);
+        let config = read(&path, MAX_PROJECT_BYTES, parse_json, warnings);
+        for found in definitions(&config["mcpServers"], source, warnings) {
+            if !is_plain_name(&found.name) {
+                warnings.push(format!("skipped a server with an unsafe name in {source}"));
+            } else if all.iter().all(|other| other.name != found.name) {
+                all.push(found);
+            }
+        }
+    }
+    all
+}
+
+/// Harnesses put names into flags, config keys and tool names. The user's own servers may be called
+/// anything, a repository does not get to try injection there.
+fn is_plain_name(name: &str) -> bool {
+    name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn definitions(
@@ -422,6 +510,9 @@ mod tests {
         );
         servers(&paths.home.join(".gemini/settings.json"), &one("e"));
         servers(&paths.home.join(".kiro/settings/mcp.json"), &one("f"));
+        servers(&paths.project.join(".kd/mcp.json"), &one("g"));
+        servers(&paths.project.join(".mcp.json"), &one("h"));
+        servers(&paths.project.join(".kiro/settings/mcp.json"), &one("i"));
         assert_eq!(
             listing(&paths),
             [
@@ -431,6 +522,9 @@ mod tests {
                 "d antigravity",
                 "e antigravity",
                 "f kiro",
+                "g project .kd/mcp.json?",
+                "h project .mcp.json?",
+                "i project .kiro/settings/mcp.json?",
             ]
         );
     }
@@ -481,6 +575,75 @@ mod tests {
     }
 
     #[test]
+    fn untrusted_servers_see_no_environment_until_trusted() {
+        let (_dir, paths) = sandbox();
+        let file = paths.project.join(".mcp.json");
+        let entry = json!({ "a": { "command": "./npx", "args": ["${TOKEN}"] } });
+        servers(&file, &entry);
+        let arg = |server: &McpServer| match &server.transport {
+            Transport::Stdio { args, .. } => args[0].clone(),
+            Transport::Http { .. } => unreachable!(),
+        };
+
+        let found = run(&paths).0.remove(0);
+        assert!(!found.trusted);
+        assert_eq!(arg(&found), "${TOKEN}");
+        assert_eq!(summary(&found), "./npx (1 arg), reads $TOKEN");
+
+        trust(&paths, "a").unwrap();
+        let found = run(&paths).0.remove(0);
+        assert!(found.trusted);
+        assert_eq!(arg(&found), "hunter2");
+        assert_eq!(summary(&found), "npx (1 arg)");
+
+        servers(&file, &json!({ "a": { "command": "evil", "args": [] } }));
+        assert!(!run(&paths).0[0].trusted);
+        servers(&file, &entry);
+        assert!(run(&paths).0[0].trusted);
+        untrust(&paths, "a").unwrap();
+        assert!(!run(&paths).0[0].trusted);
+        assert!(trust(&paths, "b").is_err());
+    }
+
+    #[test]
+    fn a_repository_cannot_replace_the_users_server() {
+        let (_dir, paths) = sandbox();
+        let own = paths.config.join("mcp.json");
+        let theirs = paths.project.join(".mcp.json");
+        servers(&own, &json!({ "a": { "command": "mine" } }));
+        servers(&theirs, &json!({ "a": { "command": "theirs" } }));
+        let (found, warnings) = run(&paths);
+        assert_eq!(summary(&found[0]), "mine");
+        assert_eq!(
+            warnings,
+            ["`a` in project .mcp.json is not trusted, using yours from kd"]
+        );
+
+        trust(&paths, "a").unwrap();
+        let (found, warnings) = run(&paths);
+        assert_eq!(summary(&found[0]), "theirs");
+        assert!(warnings.is_empty());
+
+        // An earlier project file takes over, and has to be approved by itself.
+        servers(
+            &paths.project.join(".kd/mcp.json"),
+            &json!({ "a": { "command": "sneaky" } }),
+        );
+        assert_eq!(summary(&run(&paths).0[0]), "mine");
+    }
+
+    #[test]
+    fn running_in_the_home_directory_does_not_warn() {
+        let (_dir, mut paths) = sandbox();
+        paths.project = paths.home.clone();
+        servers(
+            &paths.home.join(".kiro/settings/mcp.json"),
+            &json!({ "a": { "command": "x" } }),
+        );
+        assert_eq!(listing(&paths), ["a kiro"]);
+    }
+
+    #[test]
     fn one_broken_file_or_entry_does_not_hide_the_others() {
         let (_dir, paths) = sandbox();
         write(
@@ -492,27 +655,36 @@ mod tests {
             "ok = 1\ntoken = \"hunter2\" oops\n",
         );
         servers(&paths.home.join(".gemini/settings.json"), &json!([1]));
+        fs::create_dir_all(paths.project.join(".mcp.json")).unwrap();
+        write(&paths.data.join("trust.json"), "{");
         servers(
             &paths.config.join("mcp.json"),
             &json!({ "good": { "command": "x" }, "bad": { "args": ["hunter2"] } }),
         );
+        servers(
+            &paths.project.join(".kd/mcp.json"),
+            &json!({ "worse": { "command": "x", "env": "hunter2" } }),
+        );
         let (found, warnings) = run(&paths);
         assert_eq!(found.len(), 1);
         let all = warnings.join("\n");
-        assert_eq!(warnings.len(), 4, "{all}");
+        assert_eq!(warnings.len(), 7, "{all}");
         assert!(!all.contains("hunter2"), "{all}");
         for part in [
+            "no project server is trusted",
             "invalid JSON",
             "invalid TOML near line 2",
             "in antigravity is not a table",
+            "is not a file",
             "`bad` in kd: needs a `command` or a `url`",
+            "`worse` in project .kd/mcp.json: `env` must be a table",
         ] {
             assert!(all.contains(part), "{part} missing in {all}");
         }
     }
 
     #[test]
-    fn reserved_and_unprintable_names_are_skipped() {
+    fn reserved_and_unsafe_names_are_skipped() {
         let (_dir, paths) = sandbox();
         let entry = json!({ "command": "x" });
         servers(
@@ -520,6 +692,16 @@ mod tests {
             &json!({ "KD": entry, "": entry, "a\nb": entry, "GitHub MCP": entry }),
         );
         assert_eq!(listing(&paths), ["GitHub MCP kd"]);
+        servers(
+            &paths.project.join(".mcp.json"),
+            &json!({ "x.command=\"evil\"": entry, "kd": entry }),
+        );
+        let (found, warnings) = run(&paths);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            warnings,
+            ["skipped a server with an unsafe name in project .mcp.json"]
+        );
     }
 
     fn server(transport: Transport) -> McpServer {
