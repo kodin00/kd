@@ -14,9 +14,9 @@ use ratatui::{
 use crate::{config::Mode, event::MANDOR};
 
 use super::{
-    crew, modal, splash,
-    state::{App, Status},
-    text::{clock, count, put, truncate, width},
+    crew, modal,
+    state::{App, Item, Status},
+    text::{Fold, clean, clock, count, put, truncate, width, wrap},
     theme::{BLACK, ERR, FG, LILAC, MUTED, PURPLE, WARN, bold, ink, selected},
     transcript,
 };
@@ -90,7 +90,7 @@ pub fn render(app: &App, frame: &mut Frame, now: Instant) {
         crew::strip(app, at.strip, buf);
     }
     if app.is_fresh() {
-        splash::welcome(app, at.body, buf, app.splash(now).unwrap_or(1.0));
+        welcome(app, at.body, buf);
     } else {
         // Text stays left of the crew box, and off the line above the composer.
         let taken = at.crew.map_or(0, |crew| crew.width + 1);
@@ -119,11 +119,49 @@ pub fn render(app: &App, frame: &mut Frame, now: Instant) {
     popup(app, at.composer, buf);
     status(app, at.status, buf);
     modal::draw(app, area, buf, now);
-    app.depth.apply(buf, &app.theme);
+    app.depth.apply(buf);
     if let Some(cursor) = cursor
         && app.asks.is_empty()
     {
         frame.set_cursor_position(cursor);
+    }
+}
+
+/// The screen before the first prompt.
+fn welcome(app: &App, area: Rect, buf: &mut Buffer) {
+    let quiet = |text: String| Line::styled(text, ink(MUTED));
+    let mut lines = vec![
+        Line::default(),
+        Line::from(vec![
+            Span::styled("kd", bold(LILAC)),
+            Span::styled("  KerjainDong", bold(FG)),
+        ]),
+        quiet(app.project.clone()),
+        Line::default(),
+    ];
+    let names = app.crew.iter().map(|(role, _)| width(role)).max();
+    let names = names.unwrap_or(0);
+    lines.extend(app.crew.iter().map(|(role, spec)| {
+        Line::from(vec![
+            Span::styled(format!("{role:<names$}   "), ink(FG)),
+            Span::styled(spec.clone(), ink(MUTED)),
+        ])
+    }));
+    lines.push(Line::default());
+    let room = usize::from(area.width.saturating_sub(4)).min(90);
+    for entry in &app.mandor().entries {
+        if let Item::Notice(text) = &entry.item {
+            let text = Span::styled(clean(text).replace('\n', " "), ink(WARN));
+            let mark = [Span::styled("! ", ink(WARN))];
+            lines.extend(wrap(&[text], room, &mark, &[Span::raw("  ")], Fold::Words));
+            lines.push(Line::default());
+        }
+    }
+    lines.push(quiet(
+        "Type a job and press Enter. / lists the commands.".into(),
+    ));
+    for (y, line) in (area.y..area.bottom()).zip(&lines) {
+        put(buf, area, area.x + 2, y, line);
     }
 }
 
@@ -449,6 +487,22 @@ mod tests {
     }
 
     #[test]
+    fn the_first_screen_introduces_the_crew() {
+        let (app, now) = app();
+        let text = screen(&app, 80, 24, now);
+        for part in [
+            "kd  KerjainDong",
+            "warung",
+            "mandor     claude:opus",
+            "tukang     antigravity:neon",
+            "! boot warning",
+            "press Enter",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+    }
+
+    #[test]
     fn a_full_row_in_the_composer_is_not_clipped() {
         let (mut app, now) = app();
         for (w, h, room) in [(40, 20, 34), (40, 8, 38)] {
@@ -463,7 +517,6 @@ mod tests {
     #[test]
     fn colour_depth_applies_to_the_whole_frame() {
         let (mut app, now) = app();
-        send(&mut app, "go", now);
         assert!(
             frame(&app, 120, 30, now)
                 .content

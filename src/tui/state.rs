@@ -27,11 +27,9 @@ use super::{
     command::{self, Choice, Command},
     composer::Composer,
     text::{one_line, reveal},
-    theme::{Depth, Theme},
+    theme::Depth,
 };
 
-/// How long the opening animation runs.
-pub const SPLASH: Duration = Duration::from_millis(1500);
 /// Keys are ignored until a permission prompt has been on screen, untouched, for this long.
 pub const GUARD: Duration = Duration::from_millis(300);
 /// How long the first Ctrl+C stays armed.
@@ -313,7 +311,6 @@ pub struct View {
 /// The whole interface.
 #[derive(Debug)]
 pub struct App {
-    pub theme: Theme,
     pub depth: Depth,
     pub mode: Mode,
     pub project: String,
@@ -335,7 +332,6 @@ pub struct App {
     pub view: Cell<View>,
     quit_armed: Option<Instant>,
     started: Instant,
-    splash_skipped: bool,
     boot_notices: usize,
     /// Usage of workers that left the board.
     retired: Usage,
@@ -349,7 +345,6 @@ impl App {
             mandor.push(Item::Notice(notice.clone()));
         }
         Self {
-            theme: Theme::named(""),
             depth,
             mode: boot.mode,
             project: one_line(&boot.project),
@@ -369,23 +364,15 @@ impl App {
             view: Cell::default(),
             quit_armed: None,
             started: now,
-            splash_skipped: false,
             boot_notices: boot.notices.len(),
             retired: Usage::default(),
         }
     }
 
-    /// Time since start, the clock every animation runs on.
+    /// Time since start, which turns the spinner.
     #[must_use]
     pub fn clock(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.started)
-    }
-
-    /// Progress of the opening animation, `None` once it is over.
-    #[must_use]
-    pub fn splash(&self, now: Instant) -> Option<f32> {
-        let at = self.clock(now);
-        (!self.splash_skipped && at < SPLASH).then(|| at.as_secs_f32() / SPLASH.as_secs_f32())
     }
 
     /// Nothing has happened yet, so the welcome screen is still up.
@@ -398,9 +385,7 @@ impl App {
     #[must_use]
     pub fn frame_interval(&self, now: Instant) -> Option<Duration> {
         let ms = Duration::from_millis;
-        if self.splash(now).is_some() {
-            Some(ms(33))
-        } else if let Some(ask) = self.asks.front() {
+        if let Some(ask) = self.asks.front() {
             Some(ms(if ask.ready(now) { 250 } else { 50 }))
         } else if self.turn.is_some() || self.lanes.iter().any(|l| l.status == Status::Working) {
             Some(ms(90))
@@ -675,7 +660,6 @@ impl App {
 
     /// Applies one key press.
     pub fn on_key(&mut self, key: KeyEvent, now: Instant) -> Vec<UiAction> {
-        self.splash_skipped = true;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if ctrl && key.code == KeyCode::Char('c') {
@@ -1532,10 +1516,8 @@ mod tests {
     #[test]
     fn motion_stops_when_nothing_happens() {
         let (mut app, now) = app();
-        assert!(app.frame_interval(now).is_some());
-        let later = now + SPLASH;
-        assert_eq!(app.splash(later), None);
-        assert_eq!(app.frame_interval(later), None);
+        assert_eq!(app.frame_interval(now), None);
+        let later = now + secs(1);
         send(&mut app, "go", later);
         assert!(app.frame_interval(later).is_some());
         let _answer = request(&mut app, 0, later);
@@ -1548,14 +1530,5 @@ mod tests {
         assert!(app.frame_interval(later).is_some());
         app.presented(SCREEN, later + secs(3));
         assert_eq!(app.frame_interval(later + secs(3)), None);
-    }
-
-    #[test]
-    fn any_key_skips_the_splash() {
-        let (mut app, now) = app();
-        assert!(app.splash(now).is_some());
-        press(&mut app, KeyCode::Char('g'), now);
-        assert!(app.splash(now).is_none());
-        assert_eq!(app.composer.text(), "g");
     }
 }
