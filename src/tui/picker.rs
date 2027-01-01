@@ -302,12 +302,9 @@ impl Picker {
     }
 }
 
-/// Providers say why they have no models in their own words.
+/// The drivers say so in these words when a login would help.
 fn signed_out(problem: &str) -> bool {
-    let problem = problem.to_lowercase();
-    ["sign", "login", "log in", "logged"]
-        .iter()
-        .any(|word| problem.contains(word))
+    problem.to_lowercase().contains("not signed in")
 }
 
 /// Everything known about what the providers offer.
