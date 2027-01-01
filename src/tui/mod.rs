@@ -4,6 +4,7 @@ mod board;
 mod command;
 mod composer;
 mod markdown;
+mod modal;
 mod splash;
 mod state;
 #[cfg(test)]
