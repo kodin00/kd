@@ -62,7 +62,8 @@ pub struct PermissionRequest {
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     Once,
-    /// Allow this exact tool title until kd exits. Never persisted.
+    /// Allow the same thing until kd exits: this exact command, edits inside the project, or this
+    /// tool. Never persisted.
     Session,
     Deny,
 }
