@@ -13,6 +13,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
+use crate::process::start;
+
 /// A git work tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repo {
@@ -305,16 +307,15 @@ fn raw(command: &mut Command, input: Option<&str>) -> Result<String> {
 }
 
 fn output_bytes(command: &mut Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
-    let mut child = command
+    let command = command
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("git is not installed")?;
+        .stderr(Stdio::piped());
+    let mut child = start(command).context("git is not installed")?;
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
         // git explains itself on stderr when it stops reading early.
         let _ = stdin.write_all(input);
