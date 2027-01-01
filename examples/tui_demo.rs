@@ -1,6 +1,6 @@
 //! Plays a scripted session into the interface, so the look can be judged without any provider.
 //!
-//! `cargo run --example tui_demo [theme]`, then send any prompt. Nothing is executed.
+//! `cargo run --example tui_demo`, then send any prompt. Nothing is executed.
 
 use std::{
     sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
@@ -39,7 +39,6 @@ const WRAP_UP: &str = "## All three are back\n\n\
 fn main() -> anyhow::Result<()> {
     let config = Config::default();
     let boot = Boot {
-        theme: std::env::args().nth(1).unwrap_or(config.theme.clone()),
         mode: config.mode,
         project: "warung-kopi".into(),
         crew: config.roster(),

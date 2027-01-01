@@ -218,7 +218,6 @@ pub struct ProviderConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     pub mode: Mode,
-    pub theme: String,
     /// How many workers may run at once.
     pub max_parallel: usize,
     pub providers: BTreeMap<ProviderId, ProviderConfig>,
@@ -282,7 +281,6 @@ impl Default for Config {
         ];
         Self {
             mode: Mode::Ask,
-            theme: "neon-jakarta".into(),
             max_parallel: 4,
             providers: BTreeMap::new(),
             crew: crew
@@ -308,7 +306,7 @@ impl Config {
         let mut warnings = Vec::new();
         let mut config = Self::default();
         if let Some(text) = read_optional(&paths.config.join("config.toml"))? {
-            let mut user: Self = toml::from_str(&text).context("~/.config/kd/config.toml")?;
+            let mut user = Self::parse(&text).context("~/.config/kd/config.toml")?;
             // Naming one member must not fire the rest of the default crew.
             for (name, role) in std::mem::take(&mut config.crew) {
                 user.crew.entry(name).or_insert(role);
@@ -328,6 +326,15 @@ impl Config {
         }
         config.validate()?;
         Ok((config, warnings))
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        // Older versions wrote a theme. It means nothing now, and must not stop kd.
+        let mut table: toml::Table = toml::from_str(text)?;
+        Ok(match table.remove("theme") {
+            Some(_) => table.try_into()?,
+            None => toml::from_str(text)?,
+        })
     }
 
     fn validate(&self) -> Result<()> {
@@ -472,6 +479,16 @@ mod tests {
             config.provider(ProviderId::Codex),
             ProviderConfig::default()
         );
+    }
+
+    #[test]
+    fn a_theme_from_an_older_version_is_ignored() {
+        let (_dir, paths) = sandbox();
+        let file = paths.config.join("config.toml");
+        write(&file, "theme = \"batik\"\nmode = \"plan\"\n");
+        assert_eq!(Config::load(&paths).unwrap().0.mode, Mode::Plan);
+        write(&file, "theme = \"batik\"\nmod = \"plan\"\n");
+        assert!(Config::load(&paths).is_err());
     }
 
     #[test]

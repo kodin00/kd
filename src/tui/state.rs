@@ -347,7 +347,7 @@ impl App {
             mandor.push(Item::Notice(notice.clone()));
         }
         Self {
-            theme: Theme::named(&boot.theme),
+            theme: Theme::named(""),
             depth,
             mode: boot.mode,
             project: one_line(&boot.project),

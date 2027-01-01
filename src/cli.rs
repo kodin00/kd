@@ -79,9 +79,6 @@ struct Flags {
     /// Seat a crew member, e.g. `tukang=antigravity:neon`. Repeatable
     #[arg(long, global = true, value_name = "ROLE=PROVIDER[:MODEL][/EFFORT]")]
     crew: Vec<String>,
-    /// Colour theme of the interface
-    #[arg(long, global = true)]
-    theme: Option<String>,
     /// Continue the last session in this directory
     #[arg(short, long = "continue", global = true, conflicts_with = "resume")]
     continue_last: bool,
@@ -248,9 +245,6 @@ impl App<'_> {
         if let Some(mode) = flags.mode {
             config.mode = mode;
         }
-        if let Some(theme) = &flags.theme {
-            config.theme.clone_from(theme);
-        }
         for assignment in &flags.crew {
             config.seat(assignment)?;
         }
@@ -279,7 +273,6 @@ impl App<'_> {
         let (config, mut notices) = self.config(flags)?;
         notices.extend(catalog::discover(&self.paths).1);
         let boot = tui::Boot {
-            theme: config.theme.clone(),
             mode: config.mode,
             project: self.project(),
             crew: config.roster(),

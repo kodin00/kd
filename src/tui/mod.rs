@@ -38,7 +38,6 @@ use state::App;
 /// What the interface needs to draw its first frame.
 #[derive(Debug, Clone)]
 pub struct Boot {
-    pub theme: String,
     pub mode: Mode,
     pub project: String,
     /// `(role, spec)`, orchestrator first.
