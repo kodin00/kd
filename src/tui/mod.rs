@@ -11,6 +11,7 @@ mod state;
 mod testing;
 mod text;
 mod theme;
+mod transcript;
 
 use std::sync::mpsc::{Receiver, Sender};
 
