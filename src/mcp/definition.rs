@@ -35,6 +35,34 @@ pub(super) fn parse(raw: &Value) -> Result<Transport> {
     bail!("needs a `command` or a `url`")
 }
 
+/// Codex names the variables that hold a header instead of writing `${VAR}`.
+pub(super) fn add_codex_headers(
+    raw: &Value,
+    transport: &mut Transport,
+    env: Env,
+    missing: &mut Vec<String>,
+) -> Result<()> {
+    let Transport::Http { headers, .. } = transport else {
+        return Ok(());
+    };
+    let mut read = |variable: &str| {
+        let value = env(variable);
+        if value.is_none() {
+            missing.push(variable.to_string());
+        }
+        value
+    };
+    for (header, variable) in table(raw, "env_http_headers")? {
+        if let Some(value) = read(&variable) {
+            headers.insert(header, value);
+        }
+    }
+    if let Some(token) = raw["bearer_token_env_var"].as_str().and_then(read) {
+        headers.insert("Authorization".into(), format!("Bearer {token}"));
+    }
+    Ok(())
+}
+
 /// Fills in `${VAR}` and `${VAR:-default}`. Like Claude Code, an unset variable without a default
 /// stays as written; its name lands in `missing`.
 pub(super) fn expand(transport: Transport, env: Env, missing: &mut Vec<String>) -> Transport {
@@ -240,5 +268,25 @@ mod tests {
         let want = http("s3cret", &[("X", "s3cret")]);
         let raw = http("${TOKEN}", &[("X", "${TOKEN}")]);
         assert!(expand(raw, &env, &mut Vec::new()) == want);
+    }
+
+    #[test]
+    fn codex_headers_come_from_named_variables() {
+        let raw = json!({
+            "url": "https://x",
+            "env_http_headers": { "X-Key": "TOKEN", "X-No": "NOPE" },
+            "bearer_token_env_var": "TOKEN",
+        });
+        let mut missing = Vec::new();
+        let mut transport = parse(&raw).unwrap();
+        add_codex_headers(&raw, &mut transport, &env, &mut missing).unwrap();
+        let headers = [("X-Key", "s3cret"), ("Authorization", "Bearer s3cret")];
+        assert!(transport == http("https://x", &headers));
+        assert_eq!(missing, ["NOPE"]);
+
+        let raw = json!({ "command": "x", "bearer_token_env_var": "TOKEN" });
+        let mut transport = parse(&raw).unwrap();
+        add_codex_headers(&raw, &mut transport, &env, &mut missing).unwrap();
+        assert!(transport == parse(&raw).unwrap());
     }
 }
