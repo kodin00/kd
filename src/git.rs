@@ -29,6 +29,8 @@ pub struct Patch {
     pub tip: String,
     /// `git diff --stat` of the two.
     pub stat: String,
+    /// Changed paths, relative to the top of the work tree.
+    pub files: Vec<PathBuf>,
 }
 
 impl Repo {
@@ -177,15 +179,51 @@ impl Repo {
 
     /// Describes what changed between two snapshots. `None` when nothing did.
     pub fn compare(&self, base: &str, tip: &str) -> Result<Option<Patch>> {
-        let stat = raw(
-            git(&self.top).args(["diff", "--stat", "--no-ext-diff", "--no-color", base, tip]),
-            None,
-        )?;
-        Ok((!stat.trim().is_empty()).then(|| Patch {
+        let diff = |format: &[&str]| {
+            raw(
+                git(&self.top).arg("diff").args(format).args([
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-color",
+                    base,
+                    tip,
+                ]),
+                None,
+            )
+        };
+        let files: Vec<PathBuf> = diff(&["--name-only", "-z"])?
+            .split('\0')
+            .filter(|name| !name.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let stat = diff(&["--stat"])?.trim_end().to_string();
+        Ok(Some(Patch {
             base: base.into(),
             tip: tip.into(),
-            stat: stat.trim_end().into(),
+            stat,
+            files,
         }))
+    }
+
+    /// Names of the refs under a prefix, without the prefix.
+    #[must_use]
+    pub fn refs(&self, prefix: &str) -> Vec<String> {
+        run(
+            &self.top,
+            ["for-each-ref", "--format=%(refname)", &format!("{prefix}*")],
+        )
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|name| name.strip_prefix(prefix).map(str::to_string))
+        .collect()
+    }
+
+    /// Forgets a ref kd made.
+    pub fn delete_ref(&self, name: &str) -> Result<()> {
+        run(&self.top, ["update-ref", "-d", name]).map(drop)
     }
 
     /// Applies a patch to the work tree. All of it, or nothing.
