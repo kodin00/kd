@@ -26,3 +26,31 @@ bin_path = "."
 linux-x64 = { url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/{{version}}/cargo-deny-{{version}}-x86_64-unknown-linux-musl.tar.gz" }
 linux-arm64 = { url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/{{version}}/cargo-deny-{{version}}-aarch64-unknown-linux-musl.tar.gz" }
 macos-arm64 = { url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/{{version}}/cargo-deny-{{version}}-aarch64-apple-darwin.tar.gz" }
+
+[tools."http:shellcheck"]
+version = "0.12.0"
+strip_components = 1
+bin_path = "."
+[tools."http:shellcheck".platforms]
+linux-x64 = { url = "https://github.com/koalaman/shellcheck/releases/download/v{{version}}/shellcheck-v{{version}}.linux.x86_64.tar.gz" }
+linux-arm64 = { url = "https://github.com/koalaman/shellcheck/releases/download/v{{version}}/shellcheck-v{{version}}.linux.aarch64.tar.gz" }
+macos-x64 = { url = "https://github.com/koalaman/shellcheck/releases/download/v{{version}}/shellcheck-v{{version}}.darwin.x86_64.tar.gz" }
+macos-arm64 = { url = "https://github.com/koalaman/shellcheck/releases/download/v{{version}}/shellcheck-v{{version}}.darwin.aarch64.tar.gz" }
+
+[tools."http:shfmt"]
+version = "3.15.0"
+bin = "shfmt"
+[tools."http:shfmt".platforms]
+linux-x64 = { url = "https://github.com/mvdan/sh/releases/download/v{{version}}/shfmt_v{{version}}_linux_amd64" }
+linux-arm64 = { url = "https://github.com/mvdan/sh/releases/download/v{{version}}/shfmt_v{{version}}_linux_arm64" }
+macos-x64 = { url = "https://github.com/mvdan/sh/releases/download/v{{version}}/shfmt_v{{version}}_darwin_amd64" }
+macos-arm64 = { url = "https://github.com/mvdan/sh/releases/download/v{{version}}/shfmt_v{{version}}_darwin_arm64" }
+
+[tools."http:actionlint"]
+version = "1.7.12"
+bin_path = "."
+[tools."http:actionlint".platforms]
+linux-x64 = { url = "https://github.com/rhysd/actionlint/releases/download/v{{version}}/actionlint_{{version}}_linux_amd64.tar.gz" }
+linux-arm64 = { url = "https://github.com/rhysd/actionlint/releases/download/v{{version}}/actionlint_{{version}}_linux_arm64.tar.gz" }
+macos-x64 = { url = "https://github.com/rhysd/actionlint/releases/download/v{{version}}/actionlint_{{version}}_darwin_amd64.tar.gz" }
+macos-arm64 = { url = "https://github.com/rhysd/actionlint/releases/download/v{{version}}/actionlint_{{version}}_darwin_arm64.tar.gz" }
