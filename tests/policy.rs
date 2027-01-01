@@ -377,3 +377,14 @@ fn installer_asks_for_this_version() {
         "DEFAULT_VERSION in install.sh is not v{version}"
     );
 }
+
+#[test]
+fn the_coverage_bar_stays() {
+    let config = read_toml("mise.toml");
+    let command = config["tasks"]["coverage"]["run"].as_str().unwrap();
+    assert!(command.contains("--fail-under-lines 90 "), "{command}");
+    assert!(
+        command.contains(r"'(^|/)(src/main\.rs|src/tui/terminal\.rs|examples/.*)$'"),
+        "write tests instead of excluding files: {command}"
+    );
+}
