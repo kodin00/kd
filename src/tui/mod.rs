@@ -1,5 +1,7 @@
 //! The terminal interface.
 
+mod theme;
+
 use std::sync::mpsc::{Receiver, Sender};
 
 use anyhow::Result;
