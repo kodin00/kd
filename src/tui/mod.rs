@@ -1,5 +1,6 @@
 //! The terminal interface.
 
+mod text;
 mod theme;
 
 use std::sync::mpsc::{Receiver, Sender};
