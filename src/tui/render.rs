@@ -7,7 +7,7 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     text::{Line, Span},
-    widgets::{Block, BorderType, Clear, Widget},
+    widgets::{Clear, Widget},
 };
 
 use crate::event::MAIN;
@@ -38,32 +38,28 @@ struct Areas {
     status: Rect,
 }
 
-/// Whether the composer has a border at this height.
-const fn boxed(area: Rect) -> bool {
-    area.height >= 9
-}
-
 fn areas(app: &App, area: Rect, composer_rows: usize, info: bool) -> Areas {
     let h = area.height;
     let status = u16::from(h >= 3);
-    let border = if boxed(area) { 2 } else { 0 };
-    let rows = (composer_rows.min(8) as u16).clamp(1, (h / 4).max(1));
-    let composer = (rows + border).min(h);
-    let info = u16::from(info && h >= 6);
+    let composer = (composer_rows.min(8) as u16).clamp(1, (h / 4).max(1));
+    // Blank rows are all that sets the text field apart.
+    let above = u16::from(h >= 8);
+    let below = u16::from(h >= 14);
+    let info = if info && h >= 6 { 1 + above } else { 0 };
     let queue = if h >= 12 {
         app.queue.len().min(MAX_QUEUE) as u16
     } else {
         0
     };
-    let body = h.saturating_sub(status + composer + info + queue);
+    let body = h.saturating_sub(above + queue + info + composer + below + status);
     let row = |y: u16, height: u16| Rect::new(area.x, area.y + y.min(h), area.width, height);
     let mut out = Areas {
         strip: row(0, 0),
         body: row(0, body),
         crew: crew::place(app, row(0, body)),
-        queue: row(body, queue),
-        info: row(body + queue, info),
-        composer: row(body + queue + info, composer),
+        queue: row(body + above, queue),
+        info: row(body + above + queue, info.min(1)),
+        composer: row(body + above + queue + info, composer.min(h)),
         status: row(h - status, status),
     };
     if out.crew.is_none() && app.lanes.len() > 1 && body >= 4 {
@@ -76,9 +72,8 @@ fn areas(app: &App, area: Rect, composer_rows: usize, info: bool) -> Areas {
 /// Draws the whole interface.
 pub fn render(app: &App, frame: &mut Frame, now: Instant) {
     let area = frame.area();
-    // Borders and padding on both sides, and the mark in front of the text.
-    let chrome = if boxed(area) { 6 } else { 2 };
-    let room = usize::from(area.width).saturating_sub(chrome);
+    // A margin on both sides and the mark in front of the text.
+    let room = usize::from(area.width).saturating_sub(4);
     let (rows, cursor) = app.composer.layout(room);
     let info = info_line(app, now);
     let at = areas(app, area, rows.len(), info.is_some());
@@ -90,14 +85,13 @@ pub fn render(app: &App, frame: &mut Frame, now: Instant) {
     if app.is_fresh() {
         welcome(app, at.body, buf);
     } else {
-        // Text stays left of the crew box, and off the line above the composer.
+        // Text stays left of the crew box.
         let taken = at.crew.map_or(0, |crew| crew.width + 1);
-        let air = u16::from(at.body.height >= 8);
         let pane = Rect::new(
             at.body.x + 1.min(at.body.width),
             at.body.y,
             at.body.width.saturating_sub(2 + taken),
-            at.body.height - air,
+            at.body.height,
         );
         transcript::draw(app, app.focused(), pane, buf);
     }
@@ -198,15 +192,12 @@ fn composer(
     rows: &[String],
     cursor: (usize, usize),
 ) -> Option<(u16, u16)> {
-    let mut text = area;
-    if area.height >= 3 {
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(ink(PURPLE))
-            .render(area, buf);
-        let w = area.width.saturating_sub(4);
-        text = Rect::new(area.x + 2, area.y + 1, w, area.height - 2).intersection(area);
-    }
+    let text = Rect::new(
+        area.x + 1.min(area.width),
+        area.y,
+        area.width.saturating_sub(2),
+        area.height,
+    );
     put(buf, text, text.x, text.y, &Line::styled("❯", bold(PURPLE)));
     let height = usize::from(text.height);
     let first = (cursor.0 + 1).saturating_sub(height);
@@ -417,9 +408,9 @@ mod tests {
             (backend.cursor_visible(), backend.cursor_position())
         };
         app.composer.set("halo");
-        assert_eq!(cursor(&app), (true, (8, 17).into()));
+        assert_eq!(cursor(&app), (true, (7, 17).into()));
         app.composer.set("a\nb\nc\nd\ne\nf\ng\nh");
-        assert_eq!(cursor(&app).1, (5, 17).into());
+        assert_eq!(cursor(&app).1, (4, 17).into());
     }
 
     #[test]
@@ -441,7 +432,7 @@ mod tests {
     #[test]
     fn a_full_row_in_the_composer_is_not_clipped() {
         let (mut app, now) = app();
-        for (w, h, room) in [(40, 20, 34), (40, 8, 38)] {
+        for (w, h, room) in [(40, 20, 36), (40, 8, 36)] {
             for rows in [1, 2] {
                 app.composer.set(&"#".repeat(room * rows - 1));
                 let text = screen(&app, w, h, now);

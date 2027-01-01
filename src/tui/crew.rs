@@ -209,9 +209,6 @@ mod tests {
                     assert!(rect.contains((x, y).into()) || cell.symbol() == " ");
                 }
             }
-            // The text field and the status line keep the whole width.
-            assert_eq!(buf[(0, h - 4)].symbol(), "╭");
-            assert_eq!(buf[(w - 1, h - 4)].symbol(), "╮");
         }
     }
 
