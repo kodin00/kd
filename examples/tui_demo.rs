@@ -10,10 +10,7 @@ use std::{
 
 use kd::{
     config::{Config, ProviderId},
-    event::{
-        AgentEvent, Decision, EngineEvent, LaneId, LaneStatus, MAIN, PermissionRequest, ToolKind,
-        UiAction, Usage,
-    },
+    event::{AgentEvent, EngineEvent, LaneId, LaneStatus, MAIN, UiAction, Usage},
     tui::{Boot, run},
 };
 
@@ -39,7 +36,6 @@ const WRAP_UP: &str = "## All three are back\n\n\
 fn main() -> anyhow::Result<()> {
     let config = Config::default();
     let boot = Boot {
-        mode: config.mode,
         project: "warung-kopi".into(),
         crew: config.roster(),
         skills: ["review-pr", "deploy", "design-tokens", "changelog"]
@@ -100,7 +96,6 @@ impl Player {
         match action {
             UiAction::Quit => Err(Stop::Gone),
             UiAction::Cancel => Err(Stop::Cancelled),
-            UiAction::SetMode(mode) => self.send(EngineEvent::ModeChanged { mode }),
             UiAction::Show(what) if what == "diff" => self.send(EngineEvent::Notice {
                 text: "--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -12 +12 @@\n-token == saved\n+ct_eq(token, saved)\n".into(),
             }),
@@ -263,9 +258,8 @@ impl Player {
         )?;
         self.wait(2_500)?;
 
-        let allowed = self.ask()?;
         self.start(1, "t3", "Run command", "cargo test --package web login")?;
-        self.end(1, "t3", allowed)?;
+        self.end(1, "t3", true)?;
         self.wait(800)?;
         self.close(3, LaneStatus::Done, "1. `reset_token` never expires, `src/auth/reset.rs:41`\n2. `verify` compares in variable time")?;
         self.close(
@@ -276,25 +270,5 @@ impl Player {
         self.say(MAIN, WRAP_UP)?;
         self.usage(MAIN, 21_400, 640, Some(0.11))?;
         self.send(EngineEvent::TurnFinished { error: None })
-    }
-
-    fn ask(&self) -> Result<bool, Stop> {
-        let (reply, answer) = channel();
-        self.send(EngineEvent::Permission {
-            lane: 1,
-            request: PermissionRequest {
-                title: "Run command".into(),
-                detail: "cargo test --package web login -- --nocapture\n\nworking directory: .kd/worktrees/tukang-1".into(),
-                kind: ToolKind::Execute,
-            },
-            reply,
-        })?;
-        loop {
-            match answer.recv_timeout(Duration::from_millis(30)) {
-                Ok(decision) => return Ok(decision != Decision::Deny),
-                Err(RecvTimeoutError::Disconnected) => return Ok(false),
-                Err(RecvTimeoutError::Timeout) => self.wait(1)?,
-            }
-        }
     }
 }

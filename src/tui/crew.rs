@@ -5,7 +5,6 @@ use std::time::Instant;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::Modifier,
     text::{Line, Span},
     widgets::{Block, BorderType, Widget},
 };
@@ -15,7 +14,7 @@ use crate::event::LaneStatus;
 use super::{
     state::{App, Item, Lane, Status},
     text::{clock, one_line, put, truncate, width},
-    theme::{ERR, FG, LILAC, MUTED, OK, PURPLE, WARN, ink, selected},
+    theme::{ERR, FG, LILAC, MUTED, OK, PURPLE, ink, selected},
 };
 
 /// From this width on, the workers get a box. Below it, a strip.
@@ -57,9 +56,9 @@ pub fn draw(app: &App, area: Rect, buf: &mut Buffer, now: Instant) {
         let time = clock(lane.elapsed(now));
         let room = usize::from(clip.width).saturating_sub(names + time.len() + 5);
         let name = truncate(&lane.role, names);
-        let doing = truncate(&doing(app, lane), room);
+        let doing = truncate(&doing(lane), room);
         let mut line = Line::from(vec![
-            mark(app, lane),
+            mark(lane),
             Span::styled(format!(" {name:<names$}  "), ink(FG)),
             Span::styled(format!("{doing}{} ", pad(&doing, room)), ink(MUTED)),
             Span::styled(time, ink(MUTED)),
@@ -94,7 +93,7 @@ pub fn strip(app: &App, area: Rect, buf: &mut Buffer) {
             ink(FG)
         };
         let line = Line::from(vec![
-            mark(app, lane),
+            mark(lane),
             Span::raw(" "),
             Span::styled(lane.role.clone(), style),
             Span::raw("   "),
@@ -116,10 +115,7 @@ fn pad(text: &str, room: usize) -> String {
     " ".repeat(room.saturating_sub(width(text)))
 }
 
-fn mark(app: &App, lane: &Lane) -> Span<'static> {
-    if app.asks.iter().any(|ask| ask.lane == lane.id) {
-        return Span::styled("!", ink(WARN).add_modifier(Modifier::BOLD));
-    }
+fn mark(lane: &Lane) -> Span<'static> {
     match lane.status {
         Status::Idle => Span::styled("○", ink(MUTED)),
         Status::Working => Span::styled("●", ink(LILAC)),
@@ -138,10 +134,7 @@ pub fn verdict(status: LaneStatus) -> Span<'static> {
 }
 
 /// What a worker is up to, in a few words.
-fn doing(app: &App, lane: &Lane) -> String {
-    if app.asks.iter().any(|ask| ask.lane == lane.id) {
-        return "needs your OK".into();
-    }
+fn doing(lane: &Lane) -> String {
     match lane.status {
         Status::Closed(LaneStatus::Failed) => return "failed".into(),
         Status::Closed(LaneStatus::Cancelled) => return "stopped".into(),
@@ -173,7 +166,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        event::{AgentEvent, EngineEvent, PermissionRequest, ToolKind},
+        event::{AgentEvent, EngineEvent},
         tui::testing::*,
     };
 
@@ -184,21 +177,6 @@ mod tests {
             open(&mut app, id, "tukang", now);
         }
         (app, now)
-    }
-
-    fn ask(app: &mut App, now: Instant) {
-        let (reply, _answer) = std::sync::mpsc::channel();
-        let request = PermissionRequest {
-            title: "Bash".into(),
-            detail: "ls".into(),
-            kind: ToolKind::Execute,
-        };
-        let event = EngineEvent::Permission {
-            lane: 1,
-            request,
-            reply,
-        };
-        app.on_event(event, now);
     }
 
     #[test]
@@ -272,15 +250,6 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_that_waits_for_the_user_says_so() {
-        let (mut app, now) = busy(1);
-        ask(&mut app, now);
-        assert!(screen(&app, 80, 24, now).contains("! tukang"));
-        let text = screen(&app, 120, 36, now);
-        assert!(text.contains("! tukang  needs your OK"), "{text}");
-    }
-
-    #[test]
     fn endings_read_differently() {
         let (mut app, now) = busy(3);
         for (id, status) in [
@@ -303,7 +272,7 @@ mod tests {
         let (mut app, now) = busy(1);
         let mut after = |event: AgentEvent| {
             agent(&mut app, 1, event, now);
-            doing(&app, app.lane(1).unwrap())
+            doing(app.lane(1).unwrap())
         };
         let text = "one\n**two** `x`\n\n".into();
         assert_eq!(after(AgentEvent::Text { text }), "two x");

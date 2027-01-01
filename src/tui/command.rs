@@ -1,9 +1,6 @@
 //! Slash commands: parsing and completion.
 
-use crate::{
-    config::{Mode, ProviderId},
-    event::UiAction,
-};
+use crate::{config::ProviderId, event::UiAction};
 
 /// What a line in the composer means.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,9 +19,8 @@ const fn spec(name: &'static str, args: &'static str, about: &'static str) -> Sp
     Spec { name, args, about }
 }
 
-const COMMANDS: [Spec; 10] = [
+const COMMANDS: [Spec; 9] = [
     spec("help", "", "Show commands and keys"),
-    spec("mode", "<plan|ask|edits|yolo>", "Set what the crew may do"),
     spec(
         "crew",
         "[role=provider:model/effort]",
@@ -62,11 +58,6 @@ pub fn parse(text: &str, skills: &[String]) -> Result<Command, String> {
     }
     match name {
         "help" => Ok(Command::Help),
-        "mode" if args.is_empty() => Err("usage: /mode plan, ask, edits or yolo".into()),
-        "mode" => match args.parse::<Mode>() {
-            Ok(mode) => Ok(Command::Act(UiAction::SetMode(mode))),
-            Err(error) => Err(error.to_string()),
-        },
         "crew" if args.is_empty() => show("crew"),
         "crew" if args.contains('=') => Ok(Command::Act(UiAction::SetCrew(args.into()))),
         "crew" => {
@@ -111,15 +102,6 @@ pub fn complete(text: &str, skills: &[String], crew: &[(String, String)]) -> Vec
         })
     };
     match name {
-        // Yolo is left out on purpose: it has to be typed.
-        "mode" => [
-            (Mode::Plan, "read only"),
-            (Mode::Ask, "ask before edits and commands"),
-            (Mode::Edits, "edit freely, ask before commands"),
-        ]
-        .iter()
-        .filter_map(|(mode, about)| pick(mode.id(), about))
-        .collect(),
         "crew" => match arg.split_once('=') {
             None => crew
                 .iter()
@@ -176,10 +158,9 @@ pub fn help() -> String {
     out
 }
 
-const KEYS: [(&str, &str); 11] = [
+const KEYS: [(&str, &str); 10] = [
     ("Enter", "Send, or queue while the crew works"),
     ("Alt+Enter, Ctrl+J", "New line"),
-    ("Shift+Tab", "Next mode: plan, ask, edits"),
     (
         "Tab on an empty prompt, Ctrl+O",
         "Look at the next crew member",
@@ -214,7 +195,6 @@ mod tests {
     #[test]
     fn every_command_maps_to_its_action() {
         assert_eq!(parse("/help", &[]), Ok(Command::Help));
-        assert_eq!(act("/mode yolo"), UiAction::SetMode(Mode::Yolo));
         assert_eq!(act("/crew"), UiAction::Show("crew".into()));
         assert_eq!(
             act("/crew tukang=kiro"),
@@ -237,8 +217,7 @@ mod tests {
         for (text, part) in [
             ("/nope", "unknown command /nope"),
             ("/", "unknown command /"),
-            ("/mode", "usage"),
-            ("/mode fast", "unknown mode"),
+            ("/mode yolo", "unknown command /mode"),
             ("/theme kopi", "unknown command /theme"),
             ("/crew tukang", "usage"),
             ("/undo everything", "takes no arguments"),
@@ -267,19 +246,11 @@ mod tests {
     fn completion_offers_commands_skills_and_arguments() {
         assert_eq!(inserts("/").len(), COMMANDS.len() + 2);
         assert_eq!(inserts("/de"), ["/deploy "]);
-        assert_eq!(inserts("/mo"), ["/mode "]);
-        assert_eq!(inserts("/mode e"), ["/mode edits"]);
         assert_eq!(inserts("/crew ma"), ["/crew mandor="]);
         assert_eq!(inserts("/crew mandor=k"), ["/crew mandor=kiro"]);
-        for none in ["hi", "/help x", "/usr/bin", "/mode edits", "/de\n"] {
+        for none in ["hi", "/help x", "/usr/bin", "/de\n"] {
             assert!(inserts(none).is_empty(), "{none}");
         }
-    }
-
-    #[test]
-    fn yolo_is_never_offered() {
-        assert_eq!(inserts("/mode ").len(), 3);
-        assert!(inserts("/mode y").is_empty());
     }
 
     #[test]
@@ -288,6 +259,6 @@ mod tests {
         for spec in COMMANDS {
             assert!(help.contains(&format!("/{}", spec.name)));
         }
-        assert!(help.contains("Shift+Tab") && help.contains("yolo"));
+        assert!(help.contains("Ctrl+T"));
     }
 }

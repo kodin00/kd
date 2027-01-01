@@ -273,7 +273,6 @@ impl App<'_> {
         let (config, mut notices) = self.config(flags)?;
         notices.extend(catalog::discover(&self.paths).1);
         let boot = tui::Boot {
-            mode: config.mode,
             project: self.project(),
             crew: config.roster(),
             skills: skills::discover(&self.paths)

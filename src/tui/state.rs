@@ -4,47 +4,32 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     rc::Rc,
-    sync::mpsc::Sender,
     time::{Duration, Instant},
 };
 
 use ratatui::{
     crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind},
-    layout::Rect,
     text::Line,
 };
 
 use crate::{
-    config::{LEAD, Mode, ProviderId},
-    event::{
-        AgentEvent, Decision, EngineEvent, LaneId, LaneStatus, MAIN, PermissionRequest, ToolKind,
-        UiAction, Usage,
-    },
+    config::{LEAD, ProviderId},
+    event::{AgentEvent, EngineEvent, LaneId, LaneStatus, MAIN, UiAction, Usage},
 };
 
 use super::{
     Boot,
     command::{self, Choice, Command},
     composer::Composer,
-    text::{one_line, reveal},
+    text::one_line,
     theme::Depth,
 };
 
-/// Keys are ignored until a permission prompt has been on screen, untouched, for this long.
-pub const GUARD: Duration = Duration::from_millis(300);
 /// How long the first Ctrl+C stays armed.
 const QUIT_WINDOW: Duration = Duration::from_secs(2);
 /// Finished workers kept around to look back at.
 const MAX_CLOSED: usize = 12;
 const WHEEL: isize = 3;
-/// The smallest window a permission prompt can be read in, and so answered in.
-pub const MIN_ASK: (u16, u16) = (34, 9);
-
-/// Whether a permission prompt fits a window of this size.
-#[must_use]
-pub const fn readable(area: Rect) -> bool {
-    area.width >= MIN_ASK.0 && area.height >= MIN_ASK.1
-}
 
 /// One block of a transcript. Agent text is stored raw and cleaned when drawn, because an escape
 /// sequence can arrive split over two deltas.
@@ -271,29 +256,6 @@ pub fn parse_spec(spec: &str) -> Option<(ProviderId, Option<String>)> {
     Some((provider.parse().ok()?, model))
 }
 
-/// A tool waiting for the user's verdict. Dropping it denies.
-#[derive(Debug)]
-pub struct Ask {
-    pub lane: LaneId,
-    pub role: String,
-    pub title: String,
-    pub detail: String,
-    pub kind: ToolKind,
-    reply: Sender<Decision>,
-    /// Since when the user has been able to read it without touching a key.
-    quiet_since: Option<Instant>,
-    pub scroll: usize,
-}
-
-impl Ask {
-    /// Whether keys count yet.
-    #[must_use]
-    pub fn ready(&self, now: Instant) -> bool {
-        self.quiet_since
-            .is_some_and(|at| now.saturating_duration_since(at) >= GUARD)
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct Turn {
     pub since: Instant,
@@ -305,14 +267,12 @@ pub struct Turn {
 pub struct View {
     pub height: usize,
     pub max_top: usize,
-    pub modal_max: usize,
 }
 
 /// The whole interface.
 #[derive(Debug)]
 pub struct App {
     pub depth: Depth,
-    pub mode: Mode,
     pub project: String,
     pub crew: Vec<(String, String)>,
     pub skills: Vec<String>,
@@ -324,7 +284,6 @@ pub struct App {
     popup_closed: bool,
     pub queue: VecDeque<String>,
     pub turn: Option<Turn>,
-    pub asks: VecDeque<Ask>,
     /// An inline error under the transcript, until the next key.
     pub flash: Option<String>,
     pub show_thoughts: bool,
@@ -346,7 +305,6 @@ impl App {
         }
         Self {
             depth,
-            mode: boot.mode,
             project: one_line(&boot.project),
             crew: boot.crew,
             skills: boot.skills.iter().map(|name| one_line(name)).collect(),
@@ -357,7 +315,6 @@ impl App {
             popup_closed: false,
             queue: VecDeque::new(),
             turn: None,
-            asks: VecDeque::new(),
             flash: None,
             show_thoughts: false,
             quit: false,
@@ -383,11 +340,9 @@ impl App {
 
     /// How long until the next frame is due, or `None` when nothing moves.
     #[must_use]
-    pub fn frame_interval(&self, now: Instant) -> Option<Duration> {
+    pub fn frame_interval(&self) -> Option<Duration> {
         let ms = Duration::from_millis;
-        if let Some(ask) = self.asks.front() {
-            Some(ms(if ask.ready(now) { 250 } else { 50 }))
-        } else if self.turn.is_some() || self.lanes.iter().any(|l| l.status == Status::Working) {
+        if self.turn.is_some() || self.lanes.iter().any(|l| l.status == Status::Working) {
             Some(ms(90))
         } else {
             self.quit_armed.map(|_| ms(250))
@@ -450,16 +405,8 @@ impl App {
         command::complete(self.composer.text(), &self.skills, &self.crew)
     }
 
-    /// Tells the app a frame is on screen. A permission prompt only starts accepting keys after
-    /// it was really shown, and stops when the window got too small to read it.
-    pub fn presented(&mut self, area: Rect, now: Instant) {
-        if let Some(ask) = self.asks.front_mut() {
-            if readable(area) {
-                ask.quiet_since.get_or_insert(now);
-            } else {
-                ask.quiet_since = None;
-            }
-        }
+    /// Tells the app a frame is on screen.
+    pub fn presented(&mut self, now: Instant) {
         if !self.is_quit_armed(now) {
             self.quit_armed = None;
         }
@@ -492,12 +439,8 @@ impl App {
                 status,
                 summary,
             } => self.close(lane, status, summary, now),
-            EngineEvent::Permission {
-                lane,
-                request,
-                reply,
-            } => self.ask(lane, &request, reply),
-            EngineEvent::ModeChanged { mode } => self.mode = mode,
+            // Agents never ask. A dropped question is a no.
+            EngineEvent::Permission { .. } | EngineEvent::ModeChanged { .. } => {}
             EngineEvent::CrewChanged { crew } => {
                 self.mandor_mut().reseat(&crew);
                 self.crew = crew;
@@ -535,13 +478,6 @@ impl App {
         if clean && let Some(turn) = turn {
             lane.push(Item::TurnEnd(now.saturating_duration_since(turn.since)));
         }
-        let working: Vec<LaneId> = self
-            .lanes
-            .iter()
-            .filter(|lane| lane.status == Status::Working)
-            .map(|lane| lane.id)
-            .collect();
-        self.asks.retain(|ask| working.contains(&ask.lane));
         if clean {
             return match self.queue.pop_front() {
                 Some(next) => vec![self.send(next, now)],
@@ -588,7 +524,6 @@ impl App {
     }
 
     fn close(&mut self, id: LaneId, status: LaneStatus, summary: String, now: Instant) {
-        self.asks.retain(|ask| ask.lane != id);
         let Some(lane) = self.lanes.iter_mut().find(|lane| lane.id == id) else {
             return;
         };
@@ -620,29 +555,12 @@ impl App {
         }
     }
 
-    fn ask(&mut self, lane: LaneId, request: &PermissionRequest, reply: Sender<Decision>) {
-        let from = self.lane(lane);
-        self.asks.push_back(Ask {
-            lane,
-            role: from.map_or_else(|| format!("lane {lane}"), |lane| lane.role.clone()),
-            title: reveal(&request.title),
-            detail: reveal(&request.detail),
-            kind: request.kind,
-            reply,
-            quiet_since: None,
-            scroll: 0,
-        });
-    }
-
     /// Applies terminal input. `None` means nothing changed and no frame is needed.
     pub fn on_input(&mut self, event: &Event, now: Instant) -> Option<Vec<UiAction>> {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => Some(self.on_key(*key, now)),
             Event::Paste(text) => {
-                if self.asks.is_empty() {
-                    self.composer.insert(text);
-                    self.edited();
-                }
+                self.type_in(text);
                 Some(Vec::new())
             }
             Event::Mouse(mouse) => {
@@ -667,10 +585,6 @@ impl App {
             return self.interrupt(now);
         }
         self.quit_armed = None;
-        if !self.asks.is_empty() {
-            self.answer(key, now);
-            return Vec::new();
-        }
         self.flash = None;
         match key.code {
             KeyCode::Char('j') if ctrl => self.type_in("\n"),
@@ -678,7 +592,6 @@ impl App {
                 self.type_in("\n");
             }
             KeyCode::Enter => return self.enter(now),
-            KeyCode::BackTab => return vec![UiAction::SetMode(self.mode.cycle())],
             KeyCode::Tab if !self.popup().is_empty() => self.accept(),
             KeyCode::Tab if self.composer.is_empty() => self.next_lane(),
             KeyCode::Char('o') if ctrl => self.next_lane(),
@@ -751,8 +664,7 @@ impl App {
 
     /// Ctrl+C: stop what runs, otherwise quit on the second press.
     fn interrupt(&mut self, now: Instant) -> Vec<UiAction> {
-        let stoppable = self.turn.is_some_and(|turn| !turn.cancelling);
-        if stoppable || !self.asks.is_empty() {
+        if self.turn.is_some_and(|turn| !turn.cancelling) {
             return self.cancel();
         }
         if self.is_quit_armed(now) {
@@ -764,9 +676,6 @@ impl App {
     }
 
     fn cancel(&mut self) -> Vec<UiAction> {
-        while let Some(ask) = self.asks.pop_front() {
-            let _ = ask.reply.send(Decision::Deny);
-        }
         if let Some(turn) = &mut self.turn {
             turn.cancelling = true;
         }
@@ -782,42 +691,6 @@ impl App {
             return self.cancel();
         }
         Vec::new()
-    }
-
-    /// A key while a permission prompt is up. Only three keys decide, and only once the prompt has
-    /// been readable for a moment. Anything typed before that restarts the wait.
-    fn answer(&mut self, key: KeyEvent, now: Instant) {
-        let max = self.view.get().modal_max;
-        let Some(ask) = self.asks.front_mut() else {
-            return;
-        };
-        if !ask.ready(now) {
-            if ask.quiet_since.is_some() {
-                ask.quiet_since = Some(now);
-            }
-            return;
-        }
-        let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
-        let top = ask.scroll.min(max);
-        let decision = match key.code {
-            KeyCode::Esc => Decision::Deny,
-            KeyCode::Char('y' | 'Y') if plain => Decision::Once,
-            KeyCode::Char('a' | 'A') if plain => Decision::Session,
-            KeyCode::Char('n' | 'N') if plain => Decision::Deny,
-            other => {
-                ask.scroll = match other {
-                    KeyCode::Up => top.saturating_sub(1),
-                    KeyCode::Down => (top + 1).min(max),
-                    KeyCode::PageUp => top.saturating_sub(8),
-                    KeyCode::PageDown => (top + 8).min(max),
-                    _ => top,
-                };
-                return;
-            }
-        };
-        if let Some(ask) = self.asks.pop_front() {
-            let _ = ask.reply.send(decision);
-        }
     }
 
     /// Enter: pick a completion, or submit.
@@ -921,10 +794,6 @@ impl App {
 
     fn scroll(&mut self, delta: isize) {
         let view = self.view.get();
-        if let Some(ask) = self.asks.front_mut() {
-            ask.scroll = ask.scroll.saturating_add_signed(delta).min(view.modal_max);
-            return;
-        }
         let lane = self.focused_mut();
         let top = match lane.scroll {
             Scroll::Follow => view.max_top,
@@ -941,8 +810,6 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc::{Receiver, channel};
-
     use ratatui::crossterm::event::{MouseButton, MouseEvent};
 
     use super::*;
@@ -957,26 +824,6 @@ mod tests {
     fn prompt(text: &str) -> Vec<UiAction> {
         vec![UiAction::Prompt(text.into())]
     }
-
-    fn request(app: &mut App, lane: LaneId, now: Instant) -> Receiver<Decision> {
-        let (reply, answer) = channel();
-        let request = PermissionRequest {
-            title: "Bash".into(),
-            detail: "ls\x1b[2K".into(),
-            kind: ToolKind::Execute,
-        };
-        app.on_event(
-            EngineEvent::Permission {
-                lane,
-                request,
-                reply,
-            },
-            now,
-        );
-        answer
-    }
-
-    const SCREEN: Rect = Rect::new(0, 0, 80, 24);
 
     #[test]
     fn a_prompt_starts_a_turn() {
@@ -1042,112 +889,6 @@ mod tests {
     }
 
     #[test]
-    fn early_keys_cannot_answer_a_permission() {
-        let (mut app, now) = app();
-        open(&mut app, 1, "tukang", now);
-        let answer = request(&mut app, 1, now);
-        // Not on screen yet, no matter how long it took.
-        press(&mut app, KeyCode::Char('y'), now + secs(5));
-        app.presented(SCREEN, now + secs(5));
-        let shown = now + secs(5);
-        press(&mut app, KeyCode::Char('y'), shown + ms(100));
-        // Typing restarts the wait.
-        press(&mut app, KeyCode::Char('a'), shown + ms(350));
-        press(&mut app, KeyCode::Esc, shown + ms(600));
-        assert!(answer.try_recv().is_err());
-        // These never decide.
-        for code in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Tab] {
-            press(&mut app, code, shown + secs(1));
-        }
-        key(
-            &mut app,
-            KeyCode::Char('y'),
-            KeyModifiers::CONTROL,
-            shown + secs(1),
-        );
-        assert!(answer.try_recv().is_err());
-        press(&mut app, KeyCode::Char('y'), shown + secs(1));
-        assert_eq!(answer.try_recv(), Ok(Decision::Once));
-        assert!(app.composer.is_empty());
-    }
-
-    #[test]
-    fn permissions_queue_and_each_has_its_own_wait() {
-        let (mut app, now) = app();
-        open(&mut app, 1, "tukang", now);
-        let answers = [1, 9, 0, 0].map(|lane| request(&mut app, lane, now));
-        assert_eq!(app.asks[0].role, "tukang");
-        assert_eq!(app.asks[1].role, "lane 9");
-        assert_eq!(app.asks[0].detail, "ls<U+001B>[2K");
-        let mut at = now;
-        for (code, want) in [
-            (KeyCode::Char('a'), Decision::Session),
-            (KeyCode::Char('n'), Decision::Deny),
-            (KeyCode::Esc, Decision::Deny),
-            (KeyCode::Char('Y'), Decision::Once),
-        ] {
-            app.presented(SCREEN, at);
-            let left = app.asks.len();
-            press(&mut app, code, at + secs(1));
-            // A double press does not reach the next one.
-            press(&mut app, code, at + secs(1));
-            assert_eq!(app.asks.len(), left - 1);
-            assert_eq!(answers[4 - left].try_recv(), Ok(want));
-            at += secs(1);
-        }
-    }
-
-    #[test]
-    fn an_unreadable_prompt_cannot_be_answered() {
-        let (mut app, now) = app();
-        let answer = request(&mut app, 0, now);
-        app.presented(SCREEN, now);
-        app.presented(Rect::new(0, 0, 20, 5), now + secs(1));
-        press(&mut app, KeyCode::Char('y'), now + secs(2));
-        assert!(answer.try_recv().is_err());
-        assert_eq!(ctrl(&mut app, 'c', now + secs(2)), [UiAction::Cancel]);
-        assert_eq!(answer.try_recv(), Ok(Decision::Deny));
-    }
-
-    #[test]
-    fn prompts_of_a_finished_lane_disappear() {
-        let (mut app, now) = app();
-        send(&mut app, "go", now);
-        open(&mut app, 1, "tukang", now);
-        open(&mut app, 2, "pengawas", now);
-        let answers = [0, 1, 2].map(|lane| request(&mut app, lane, now));
-        close(&mut app, 1, LaneStatus::Failed, now);
-        app.on_event(finish(None), now);
-        assert_eq!(app.asks.len(), 1);
-        assert_eq!(app.asks[0].lane, 2);
-        assert!(answers[0].recv().is_err() && answers[1].recv().is_err());
-    }
-
-    #[test]
-    fn long_permissions_scroll() {
-        let (mut app, now) = app();
-        let _answer = request(&mut app, 0, now);
-        app.presented(SCREEN, now);
-        app.view.set(View {
-            modal_max: 10,
-            ..View::default()
-        });
-        let later = now + secs(1);
-        for (code, want) in [
-            (KeyCode::PageDown, 8),
-            (KeyCode::Down, 9),
-            (KeyCode::PageDown, 10),
-            (KeyCode::Up, 9),
-            (KeyCode::PageUp, 1),
-        ] {
-            press(&mut app, code, later);
-            assert_eq!(app.asks[0].scroll, want);
-        }
-        wheel(&mut app, MouseEventKind::ScrollDown, later);
-        assert_eq!(app.asks[0].scroll, 4);
-    }
-
-    #[test]
     fn ctrl_c_stops_then_quits() {
         let (mut app, now) = app();
         send(&mut app, "go", now);
@@ -1158,22 +899,10 @@ mod tests {
         press(&mut app, KeyCode::Char('x'), now);
         assert!(ctrl(&mut app, 'c', now).is_empty());
         assert!(ctrl(&mut app, 'c', now + secs(5)).is_empty());
-        app.presented(SCREEN, now + secs(6));
+        app.presented(now + secs(6));
         assert!(app.is_quit_armed(now + secs(6)));
         assert_eq!(ctrl(&mut app, 'c', now + secs(6)), [UiAction::Quit]);
         assert!(app.quit);
-    }
-
-    #[test]
-    fn modes_change_only_when_the_engine_says_so() {
-        let (mut app, now) = app();
-        assert_eq!(
-            press(&mut app, KeyCode::BackTab, now),
-            [UiAction::SetMode(Mode::Edits)]
-        );
-        assert_eq!(app.mode, Mode::Ask);
-        app.on_event(EngineEvent::ModeChanged { mode: Mode::Yolo }, now);
-        assert_eq!(app.mode, Mode::Yolo);
     }
 
     #[test]
@@ -1304,7 +1033,6 @@ mod tests {
         app.view.set(View {
             height: 10,
             max_top: 50,
-            modal_max: 0,
         });
         press(&mut app, KeyCode::PageUp, now);
         assert_eq!(app.mandor().scroll, Scroll::At(42));
@@ -1337,16 +1065,10 @@ mod tests {
         press(&mut app, KeyCode::Down, now);
         press(&mut app, KeyCode::Down, now);
         assert_eq!(app.picked, 1);
-        // `/mode` needs a value, so Enter only fills it in.
-        assert!(press(&mut app, KeyCode::Enter, now).is_empty());
-        assert_eq!(app.composer.text(), "/mode ");
         press(&mut app, KeyCode::Tab, now);
-        assert_eq!(app.composer.text(), "/mode plan");
+        assert_eq!(app.composer.text(), "/crew");
         assert!(app.popup().is_empty());
-        assert_eq!(
-            press(&mut app, KeyCode::Enter, now),
-            [UiAction::SetMode(Mode::Plan)]
-        );
+        app.composer.take();
         // A command that takes nothing runs on the first Enter.
         type_text(&mut app, "/us", now);
         assert_eq!(
@@ -1416,9 +1138,6 @@ mod tests {
         release.kind = KeyEventKind::Release;
         assert!(!input(Event::Key(release)));
         assert!(input(Event::Key(KeyEvent::from(KeyCode::Char('c')))));
-        assert_eq!(app.composer.text(), "a\nbc");
-        let _answer = request(&mut app, 0, now);
-        app.on_input(&Event::Paste("y".into()), now);
         assert_eq!(app.composer.text(), "a\nbc");
     }
 
@@ -1517,19 +1236,15 @@ mod tests {
     #[test]
     fn motion_stops_when_nothing_happens() {
         let (mut app, now) = app();
-        assert_eq!(app.frame_interval(now), None);
+        assert_eq!(app.frame_interval(), None);
         let later = now + secs(1);
         send(&mut app, "go", later);
-        assert!(app.frame_interval(later).is_some());
-        let _answer = request(&mut app, 0, later);
-        assert_eq!(app.frame_interval(later), Some(ms(50)));
-        app.presented(SCREEN, later);
-        assert_eq!(app.frame_interval(later + secs(1)), Some(ms(250)));
+        assert!(app.frame_interval().is_some());
         app.on_event(finish(None), later);
-        assert_eq!(app.frame_interval(later), None);
+        assert_eq!(app.frame_interval(), None);
         ctrl(&mut app, 'c', later);
-        assert!(app.frame_interval(later).is_some());
-        app.presented(SCREEN, later + secs(3));
-        assert_eq!(app.frame_interval(later + secs(3)), None);
+        assert!(app.frame_interval().is_some());
+        app.presented(later + secs(3));
+        assert_eq!(app.frame_interval(), None);
     }
 }

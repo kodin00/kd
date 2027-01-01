@@ -7,7 +7,6 @@ mod command;
 mod composer;
 mod crew;
 mod markdown;
-mod modal;
 mod render;
 mod state;
 mod terminal;
@@ -27,17 +26,13 @@ use std::{
 use anyhow::Result;
 use ratatui::{Terminal, backend::Backend, crossterm::event::Event};
 
-use crate::{
-    config::Mode,
-    event::{EngineEvent, UiAction},
-};
+use crate::event::{EngineEvent, UiAction};
 
 use state::App;
 
 /// What the interface needs to draw its first frame.
 #[derive(Debug, Clone)]
 pub struct Boot {
-    pub mode: Mode,
     pub project: String,
     /// `(role, spec)`, orchestrator first.
     pub crew: Vec<(String, String)>,
@@ -98,7 +93,7 @@ where
         }
 
         let now = Instant::now();
-        let interval = app.frame_interval(now);
+        let interval = app.frame_interval();
         let due = match (interval, drawn) {
             (Some(every), Some(last)) => now.saturating_duration_since(last) >= every,
             // One last frame after the work ends, to settle it.
@@ -106,11 +101,9 @@ where
             (Some(_), None) => true,
         };
         if dirty || due {
-            let area = terminal
-                .draw(|frame| render::render(&app, frame, now))?
-                .area;
+            terminal.draw(|frame| render::render(&app, frame, now))?;
             let now = Instant::now();
-            app.presented(area, now);
+            app.presented(now);
             drawn = Some(now);
             dirty = false;
             moving = interval.is_some();
@@ -140,7 +133,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::event::{Decision, PermissionRequest, ToolKind};
 
     /// Plays key presses, one batch per wait. Runs a hook first, like an engine would.
     struct Script<F: FnMut(usize)> {
@@ -223,29 +215,6 @@ mod tests {
         assert!(view.contains("halo bos"), "{view}");
         let sent: Vec<_> = actions_rx.try_iter().collect();
         assert_eq!(sent, [UiAction::Prompt("hi".into()), UiAction::Quit]);
-    }
-
-    #[test]
-    fn type_ahead_does_not_approve_a_permission() {
-        let (events_tx, events) = channel();
-        let (actions, _actions_rx) = channel();
-        let (reply, answer) = channel();
-        let request = PermissionRequest {
-            title: "Bash".into(),
-            detail: "rm -rf /".into(),
-            kind: ToolKind::Execute,
-        };
-        events_tx
-            .send(EngineEvent::Permission {
-                lane: 0,
-                request,
-                reply,
-            })
-            .unwrap();
-        let (result, view) = play(vec![keys("yay\n"), vec![]], &events, &actions, |_| {});
-        assert!(result.is_err());
-        assert!(view.contains("rm -rf /"), "{view}");
-        assert_eq!(answer.try_recv().ok(), None::<Decision>);
     }
 
     #[test]

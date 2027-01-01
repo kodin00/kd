@@ -11,10 +11,10 @@ use ratatui::{
     widgets::{Block, BorderType, Clear, Widget},
 };
 
-use crate::{config::Mode, event::MAIN};
+use crate::event::MAIN;
 
 use super::{
-    crew, modal,
+    crew,
     state::{App, Item, Status},
     text::{Fold, clean, clock, count, put, truncate, width, wrap},
     theme::{BLACK, ERR, FG, LILAC, MUTED, PURPLE, WARN, bold, ink, selected},
@@ -118,11 +118,8 @@ pub fn render(app: &App, frame: &mut Frame, now: Instant) {
     let cursor = composer(app, at.composer, buf, &rows, cursor);
     popup(app, at.composer, buf);
     status(app, at.status, buf);
-    modal::draw(app, area, buf, now);
     app.depth.apply(buf);
-    if let Some(cursor) = cursor
-        && app.asks.is_empty()
-    {
+    if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
     }
 }
@@ -205,10 +202,9 @@ fn composer(
 ) -> Option<(u16, u16)> {
     let mut text = area;
     if area.height >= 3 {
-        let yolo = app.mode == Mode::Yolo;
         Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(ink(if yolo { ERR } else { PURPLE }))
+            .border_style(ink(PURPLE))
             .render(area, buf);
         let w = area.width.saturating_sub(4);
         text = Rect::new(area.x + 2, area.y + 1, w, area.height - 2).intersection(area);
@@ -266,22 +262,11 @@ fn popup(app: &App, composer: Rect, buf: &mut Buffer) {
     }
 }
 
-/// Mode, seat, usage and key hints. Hints go first when space runs out.
+/// Seat, usage and key hints. Hints go first when space runs out.
 fn status(app: &App, area: Rect, buf: &mut Buffer) {
     if area.height == 0 {
         return;
     }
-    let mode = match app.mode {
-        Mode::Yolo => {
-            let text = if area.width >= 90 {
-                " YOLO: RUNS EVERYTHING WITHOUT ASKING "
-            } else {
-                " YOLO "
-            };
-            Span::styled(text, bold(BLACK).bg(ERR))
-        }
-        mode => Span::styled(format!(" {mode} "), selected()),
-    };
     let mut facts = vec![app.mandor().seat()];
     let usage = app.usage();
     if usage.input_tokens + usage.output_tokens > 0 {
@@ -295,11 +280,10 @@ fn status(app: &App, area: Rect, buf: &mut Buffer) {
         facts.push(format!("${cost:.2}"));
     }
     facts.push(truncate(&app.project, 24));
-    let facts = Span::styled(format!("  {}", facts.join("  ")), ink(MUTED));
-    let line = Line::from(vec![mode, facts]);
+    let line = Line::styled(format!("  {}", facts.join("  ")), ink(MUTED));
     put(buf, area, area.x, area.y, &line);
     let mut x = area.right();
-    for hint in ["/ commands", "Shift+Tab mode", "Tab crew"] {
+    for hint in ["/ commands", "Tab crew"] {
         let size = width(hint) as u16 + 2;
         if x < area.x + line.width() as u16 + size + 2 {
             break;
@@ -315,7 +299,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        event::{AgentEvent, EngineEvent, PermissionRequest, ToolKind, Usage},
+        event::{AgentEvent, Usage},
         tui::{testing::*, theme::Depth},
     };
 
@@ -356,23 +340,6 @@ mod tests {
                 screen(&app, w, h, now);
             }
         }
-        let (reply, _answer) = std::sync::mpsc::channel();
-        let request = PermissionRequest {
-            title: "t".into(),
-            detail: "d\n".repeat(50),
-            kind: ToolKind::Other,
-        };
-        app.on_event(
-            EngineEvent::Permission {
-                lane: 1,
-                request,
-                reply,
-            },
-            now,
-        );
-        for (w, h) in sizes() {
-            screen(&app, w, h, now);
-        }
     }
 
     #[test]
@@ -388,29 +355,16 @@ mod tests {
         let text = screen(&app, 120, 30, now);
         let status = text.lines().last().unwrap();
         for part in [
-            " ask ",
             "claude:opus",
             "↑12.0k ↓340",
             "$0.50",
             "warung",
             "/ commands",
-            "Shift+Tab mode",
         ] {
             assert!(status.contains(part), "{part}: {status}");
         }
         let text = screen(&app, 50, 20, now);
         assert!(!text.lines().last().unwrap().contains("commands"));
-    }
-
-    #[test]
-    fn yolo_is_loud() {
-        let (mut app, now) = app();
-        app.mode = Mode::Yolo;
-        assert!(screen(&app, 120, 30, now).contains("YOLO: RUNS EVERYTHING WITHOUT ASKING"));
-        assert!(screen(&app, 60, 20, now).contains(" YOLO "));
-        let border = frame(&app, 60, 20, now)[(0, 16)].clone();
-        assert_eq!(border.symbol(), "╭");
-        assert_eq!(border.fg, ERR);
     }
 
     #[test]
@@ -456,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cursor_follows_the_text_and_hides_behind_a_modal() {
+    fn the_cursor_follows_the_text() {
         let (mut app, now) = app();
         let cursor = |app: &App| {
             let mut terminal =
@@ -469,21 +423,6 @@ mod tests {
         assert_eq!(cursor(&app), (true, (8, 17).into()));
         app.composer.set("a\nb\nc\nd\ne\nf\ng\nh");
         assert_eq!(cursor(&app).1, (5, 17).into());
-        let (reply, _answer) = std::sync::mpsc::channel();
-        let request = PermissionRequest {
-            title: "t".into(),
-            detail: "d".into(),
-            kind: ToolKind::Other,
-        };
-        app.on_event(
-            EngineEvent::Permission {
-                lane: 0,
-                request,
-                reply,
-            },
-            now,
-        );
-        assert!(!cursor(&app).0);
     }
 
     #[test]

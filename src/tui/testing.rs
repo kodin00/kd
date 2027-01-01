@@ -10,7 +10,7 @@ use ratatui::{
 };
 
 use crate::{
-    config::{Mode, ProviderId},
+    config::ProviderId,
     event::{AgentEvent, EngineEvent, LaneId, LaneStatus, UiAction},
 };
 
@@ -26,7 +26,6 @@ pub fn ms(n: u64) -> Duration {
 
 pub fn boot() -> Boot {
     Boot {
-        mode: Mode::Ask,
         project: "warung".into(),
         crew: vec![
             ("mandor".into(), "claude:opus".into()),
