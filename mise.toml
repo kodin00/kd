@@ -54,3 +54,33 @@ linux-x64 = { url = "https://github.com/rhysd/actionlint/releases/download/v{{ve
 linux-arm64 = { url = "https://github.com/rhysd/actionlint/releases/download/v{{version}}/actionlint_{{version}}_linux_arm64.tar.gz" }
 macos-x64 = { url = "https://github.com/rhysd/actionlint/releases/download/v{{version}}/actionlint_{{version}}_darwin_amd64.tar.gz" }
 macos-arm64 = { url = "https://github.com/rhysd/actionlint/releases/download/v{{version}}/actionlint_{{version}}_darwin_arm64.tar.gz" }
+
+# Tasks. `mise run ci` is everything CI runs.
+
+[tasks.fmt]
+description = "Format Rust and shell"
+run = ["cargo fmt", "shfmt -w install.sh scripts/*.sh .githooks/*"]
+
+[tasks."lint:rustfmt"]
+description = "Check Rust formatting"
+run = "cargo fmt --check"
+
+[tasks."lint:clippy"]
+description = "Clippy, warnings are errors"
+run = "cargo clippy --locked --all-targets -- -D warnings"
+
+[tasks."lint:shellcheck"]
+description = "Check the shell scripts"
+run = "shellcheck install.sh scripts/*.sh .githooks/*"
+
+[tasks."lint:shfmt"]
+description = "Check shell formatting"
+run = "shfmt -d install.sh scripts/*.sh .githooks/*"
+
+[tasks."lint:workflows"]
+description = "Check the GitHub workflows"
+run = "actionlint"
+
+[tasks.lint]
+description = "Every linter, in parallel"
+depends = ["lint:*"]
