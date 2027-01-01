@@ -1,0 +1,37 @@
+# `mise run audit`. Known vulnerabilities, licences, and where crates come from.
+
+[graph]
+targets = [
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+# An exception needs an id, a reason and a date to look at it again.
+ignore = []
+
+[licenses]
+# Permissive only. Ask the owner before adding one.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+unused-allowed-license = "deny"
+
+[bans]
+wildcards = "deny"
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,0 +1,69 @@
+#!/bin/sh
+# Keeps the history honest: Conventional Commit subjects, and no co-author or AI attribution.
+#
+#   commit-msg <file>         git's own call, skips comment lines and the verbose diff
+#   commit-msg --raw <file>   every line counts, for messages that are already committed
+set -eu
+LC_ALL=C
+export LC_ALL
+
+raw=0
+if [ "${1:-}" = "--raw" ]; then
+    raw=1
+    shift
+fi
+file=${1:?usage: commit-msg [--raw] <message file>}
+
+if [ "$raw" -eq 1 ]; then
+    message=$(cat "$file")
+else
+    message=$(sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$file")
+fi
+
+reject() {
+    printf 'commit rejected: %s\n' "$1" >&2
+    [ -z "${2:-}" ] || printf '    %s\n' "$2" >&2
+    exit 1
+}
+
+# First line that matches, or nothing.
+find_line() {
+    printf '%s\n' "$message" | grep -iE -m 1 -e "$1" || true
+}
+
+line=$(find_line 'co[ _-]?authored[ _-]?by[[:space:]]*:')
+[ -z "$line" ] || reject "no co-authors in this repository, ever" "$line"
+
+ai='claude|anthropic|codex|openai|chatgpt|gpt|copilot|cursor|gemini|antigravity|kiro|ai|an ai|an llm'
+
+line=$(find_line "^[^[:alnum:]]*generated[ -](with|by)([^[:alpha:]]|\$)")
+[ -z "$line" ] || reject "no \"Generated with\" attribution" "$line"
+
+line=$(find_line "(generated|written|authored|created|made|assisted)[ -](with|by|using)[^[:alnum:]]+($ai)([^[:alnum:]]|\$)")
+[ -z "$line" ] || reject "no AI attribution" "$line"
+
+line=$(find_line '^[^[:alnum:]]*(ai-)?assisted-by[[:space:]]*:')
+[ -z "$line" ] || reject "no AI attribution" "$line"
+
+line=$(find_line 'noreply@(anthropic|openai)\.com')
+[ -z "$line" ] || reject "no AI attribution" "$line"
+
+line=$(find_line '(claude\.ai/(code|chat|share)|chatgpt\.com/(c|codex|share|s))/|^[^[:alnum:]]*[a-z]+-session(-id|-url)?[[:space:]]*:')
+[ -z "$line" ] || reject "no agent session links" "$line"
+
+subject=$(printf '%s\n' "$message" | sed -n '/[^[:space:]]/{p;q;}')
+[ -n "$subject" ] || reject "the message is empty"
+
+case $subject in
+    "Merge "* | "Revert \""*) exit 0 ;;
+esac
+
+types='feat|fix|perf|refactor|docs|test|build|ci|chore|style|revert'
+printf '%s\n' "$subject" | grep -qE "^($types)(\([a-z0-9][a-z0-9._/-]*\))?!?: [^[:space:]].*\$" ||
+    reject "use a Conventional Commit subject, for example \"feat(tui): show the crew\"" "$subject"
+
+[ "${#subject}" -le 100 ] || reject "keep the subject within 100 characters" "$subject"
+
+case $subject in
+    *.) reject "drop the full stop at the end of the subject" "$subject" ;;
+esac

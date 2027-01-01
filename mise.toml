@@ -1,0 +1,116 @@
+# One file decides the toolchain. Exact versions only; `mise.lock` holds the checksums.
+min_version = "2026.12.17"
+
+[settings]
+lockfile = true
+
+[tools]
+rust = { version = "1.100.1", profile = "minimal", components = "clippy,rustfmt,llvm-tools-preview" }
+
+[tools."http:cargo-llvm-cov"]
+version = "0.9.4"
+bin_path = "."
+[tools."http:cargo-llvm-cov".platforms]
+linux-x64 = { url = "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v{{version}}/cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz" }
+linux-arm64 = { url = "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v{{version}}/cargo-llvm-cov-aarch64-unknown-linux-musl.tar.gz" }
+macos-x64 = { url = "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v{{version}}/cargo-llvm-cov-x86_64-apple-darwin.tar.gz" }
+macos-arm64 = { url = "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v{{version}}/cargo-llvm-cov-aarch64-apple-darwin.tar.gz" }
+
+# Upstream ships no Intel macOS build.
+[tools."http:cargo-deny"]
+version = "0.22.3"
+os = ["linux", "macos/arm64"]
+strip_components = 1
+bin_path = "."
+[tools."http:cargo-deny".platforms]
+linux-x64 = { url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/{{version}}/cargo-deny-{{version}}-x86_64-unknown-linux-musl.tar.gz" }
+linux-arm64 = { url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/{{version}}/cargo-deny-{{version}}-aarch64-unknown-linux-musl.tar.gz" }
+macos-arm64 = { url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/{{version}}/cargo-deny-{{version}}-aarch64-apple-darwin.tar.gz" }
+
+[tools."http:shellcheck"]
+version = "0.12.0"
+strip_components = 1
+bin_path = "."
+[tools."http:shellcheck".platforms]
+linux-x64 = { url = "https://github.com/koalaman/shellcheck/releases/download/v{{version}}/shellcheck-v{{version}}.linux.x86_64.tar.gz" }
+linux-arm64 = { url = "https://github.com/koalaman/shellcheck/releases/download/v{{version}}/shellcheck-v{{version}}.linux.aarch64.tar.gz" }
+macos-x64 = { url = "https://github.com/koalaman/shellcheck/releases/download/v{{version}}/shellcheck-v{{version}}.darwin.x86_64.tar.gz" }
+macos-arm64 = { url = "https://github.com/koalaman/shellcheck/releases/download/v{{version}}/shellcheck-v{{version}}.darwin.aarch64.tar.gz" }
+
+[tools."http:shfmt"]
+version = "3.15.0"
+bin = "shfmt"
+[tools."http:shfmt".platforms]
+linux-x64 = { url = "https://github.com/mvdan/sh/releases/download/v{{version}}/shfmt_v{{version}}_linux_amd64" }
+linux-arm64 = { url = "https://github.com/mvdan/sh/releases/download/v{{version}}/shfmt_v{{version}}_linux_arm64" }
+macos-x64 = { url = "https://github.com/mvdan/sh/releases/download/v{{version}}/shfmt_v{{version}}_darwin_amd64" }
+macos-arm64 = { url = "https://github.com/mvdan/sh/releases/download/v{{version}}/shfmt_v{{version}}_darwin_arm64" }
+
+[tools."http:actionlint"]
+version = "1.7.12"
+bin_path = "."
+[tools."http:actionlint".platforms]
+linux-x64 = { url = "https://github.com/rhysd/actionlint/releases/download/v{{version}}/actionlint_{{version}}_linux_amd64.tar.gz" }
+linux-arm64 = { url = "https://github.com/rhysd/actionlint/releases/download/v{{version}}/actionlint_{{version}}_linux_arm64.tar.gz" }
+macos-x64 = { url = "https://github.com/rhysd/actionlint/releases/download/v{{version}}/actionlint_{{version}}_darwin_amd64.tar.gz" }
+macos-arm64 = { url = "https://github.com/rhysd/actionlint/releases/download/v{{version}}/actionlint_{{version}}_darwin_arm64.tar.gz" }
+
+# Tasks. `mise run ci` is everything CI runs.
+
+[tasks.fmt]
+description = "Format Rust and shell"
+run = ["cargo fmt", "shfmt -w install.sh scripts/*.sh .githooks/*"]
+
+[tasks."lint:rustfmt"]
+description = "Check Rust formatting"
+run = "cargo fmt --check"
+
+[tasks."lint:clippy"]
+description = "Clippy, warnings are errors"
+run = "cargo clippy --locked --all-targets -- -D warnings"
+
+[tasks."lint:shellcheck"]
+description = "Check the shell scripts"
+run = "shellcheck install.sh scripts/*.sh .githooks/*"
+
+[tasks."lint:shfmt"]
+description = "Check shell formatting"
+run = "shfmt -d install.sh scripts/*.sh .githooks/*"
+
+[tasks."lint:workflows"]
+description = "Check the GitHub workflows"
+run = "actionlint"
+
+[tasks.lint]
+description = "Every linter, in parallel"
+depends = ["lint:*"]
+
+[tasks.test]
+description = "Run the tests"
+run = "cargo test --locked"
+
+# Left out: the process entry point and the raw terminal setup, which need a real terminal, and
+# the examples. Nothing else goes on this list.
+[tasks.coverage]
+description = "Run the tests, at least 90% of lines covered"
+run = '''cargo llvm-cov --locked --fail-under-lines 90 --ignore-filename-regex '(^|/)(src/main\.rs|src/tui/terminal\.rs|examples/.*)$' '''
+
+[tasks.audit]
+description = "Advisories, licences and crate sources"
+run = "cargo deny --locked check"
+
+[tasks.commits]
+description = "Check this branch's commit messages"
+run = "scripts/check-commits.sh"
+
+[tasks.build]
+description = "Release build"
+run = "cargo build --release --locked"
+
+[tasks.ci]
+description = "Everything, in parallel. Coverage runs the tests"
+depends = ["lint", "coverage", "audit", "commits"]
+
+[tasks.install-hooks]
+description = "Use the hooks in .githooks"
+run = "git config core.hooksPath .githooks"
