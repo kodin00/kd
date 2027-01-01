@@ -61,9 +61,11 @@ impl Task {
         if self.finished() {
             view["report"] = json!(self.report);
         }
-        if let (Some(patch), Some(branch)) = (&self.patch, &self.branch) {
+        if let Some(patch) = &self.patch {
             view["changes"] = json!(patch.stat);
-            view["branch"] = json!(branch);
+            if let Some(branch) = &self.branch {
+                view["branch"] = json!(branch);
+            }
             view["applied"] = json!(self.applied);
             if !self.applied {
                 view["next"] = json!(
@@ -550,9 +552,15 @@ fn apply(shared: &Arc<Shared>, id: &str) -> Result<String> {
     }
     let _guard = lock(&shared.git);
     repo.apply(&patch).with_context(|| {
-        format!("nothing was changed, because the patch no longer fits. The work is on branch `{}`; bring it in by hand", branch.unwrap_or_default())
+        format!("nothing was changed, because the patch no longer fits. The work is on branch `{}`; bring it in by hand", branch.as_deref().unwrap_or_default())
     })?;
-    with_task(shared, id, |task| task.applied = true)?;
+    if let Some(branch) = &branch {
+        let _ = repo.delete_ref(&format!("refs/heads/{branch}"));
+    }
+    with_task(shared, id, |task| {
+        task.applied = true;
+        task.branch = None;
+    })?;
     Ok(format!(
         "Applied {} file(s) as uncommitted edits:\n{}",
         patch.files.len(),
