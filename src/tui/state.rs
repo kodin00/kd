@@ -143,6 +143,10 @@ impl Lane {
     }
 
     fn push(&mut self, item: Item) {
+        // The same notice twice in a row says nothing new.
+        if matches!(item, Item::Notice(_)) && self.entries.last().is_some_and(|e| e.item == item) {
+            return;
+        }
         self.entries.push(Entry::new(item));
     }
 
@@ -273,6 +277,7 @@ impl App {
         for notice in &boot.notices {
             main.push(Item::Notice(notice.clone()));
         }
+        let boot_notices = main.entries.len();
         Self {
             depth,
             project: one_line(&boot.project),
@@ -292,7 +297,7 @@ impl App {
             view: Cell::default(),
             quit_armed: None,
             started: now,
-            boot_notices: boot.notices.len(),
+            boot_notices,
         }
     }
 
@@ -799,6 +804,19 @@ mod tests {
         let (mut app, now) = app();
         app.on_event(EngineEvent::TurnStarted, now);
         assert!(app.turn.is_some());
+    }
+
+    #[test]
+    fn a_repeated_notice_shows_once() {
+        let (_, now) = app();
+        let notices = ["same", "same", "other", "same"].map(String::from).to_vec();
+        let mut app = App::new(Boot { notices, ..boot() }, Depth::True, now);
+        assert!(app.is_fresh());
+        assert_eq!(app.main().entries.len(), 3);
+        for _ in 0..2 {
+            app.on_event(EngineEvent::Notice { text: "new".into() }, now);
+        }
+        assert_eq!(app.main().entries.len(), 4);
     }
 
     #[test]
