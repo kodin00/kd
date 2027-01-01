@@ -1,5 +1,7 @@
 //! Skills installed for other harnesses, shared with the whole crew.
 
+mod frontmatter;
+
 use std::path::PathBuf;
 
 use crate::paths::Paths;
