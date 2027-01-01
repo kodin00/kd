@@ -43,6 +43,17 @@ fn files(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// The workflows and composite actions.
+fn workflows() -> Vec<PathBuf> {
+    files(&root().join(".github"))
+        .into_iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "yml" || ext == "yaml")
+        })
+        .collect()
+}
+
 /// `1.2.3`, with an optional `-pre` or `+build`.
 fn is_exact(version: &str) -> bool {
     let core = version.split(['-', '+']).next().unwrap_or_default();
@@ -97,6 +108,28 @@ fn loose_tools(config: &Table) -> Vec<String> {
         })
         .map(|(name, _)| name.clone())
         .collect()
+}
+
+/// Why a `uses:` line is not a pin, if it is not one.
+fn loose_action(line: &str) -> Option<&'static str> {
+    let line = line.trim_start().trim_start_matches("- ").trim_start();
+    let action = line.strip_prefix("uses:")?.trim();
+    if action.starts_with("./") {
+        return None;
+    }
+    let (action, comment) = action.split_once('#').unwrap_or((action, ""));
+    let (_, revision) = action.trim().rsplit_once('@').unwrap_or_default();
+    if revision.len() != 40
+        || !revision
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Some("is not pinned to a full commit SHA");
+    }
+    if !comment.trim().strip_prefix('v').is_some_and(is_exact) {
+        return Some("needs a comment with its exact version, like `# v1.2.3`");
+    }
+    None
 }
 
 #[test]
@@ -232,4 +265,64 @@ fn rust_is_the_same_everywhere() {
         version
     );
     assert_eq!(read_toml("Cargo.toml")["package"]["rust-version"], version);
+}
+
+#[test]
+fn actions_are_commits() {
+    let mut pins = 0;
+    for path in workflows() {
+        for line in read(&path).lines() {
+            pins += usize::from(line.contains("uses:"));
+            if let Some(problem) = loose_action(line) {
+                panic!("{}: `{}` {problem}", path.display(), line.trim());
+            }
+        }
+    }
+    assert!(pins > 0);
+}
+
+#[test]
+fn loose_actions_are_found() {
+    let sha = "3d3c42e5aac5ba805825da76410c181273ba90b1";
+    for line in [
+        "- uses: a/b@v1",
+        "uses: a/b@v1.2.3 # v1.2.3",
+        "uses: a/b@master",
+        "uses: a/b",
+        "uses: docker://alpine:3",
+        "uses: a/b@3d3c42e # v1.2.3",
+        &format!("uses: a/b@{sha}"),
+        &format!("uses: a/b@{sha} # v1"),
+        &format!("uses: a/b@{sha} # main"),
+        &format!("uses: a/b@{} # v1.2.3", sha.to_uppercase()),
+    ] {
+        assert!(loose_action(line).is_some(), "{line}");
+    }
+    for line in [
+        &format!("      - uses: a/b/c@{sha} # v1.2.3"),
+        "uses: ./.github/actions/x",
+        "run: echo uses",
+    ] {
+        assert_eq!(loose_action(line), None, "{line}");
+    }
+}
+
+#[test]
+fn workflows_start_with_no_rights() {
+    for path in workflows() {
+        let text = read(&path);
+        if !text.contains("\njobs:") {
+            continue; // dependabot.yml
+        }
+        let name = path.display();
+        assert!(
+            text.contains("\npermissions:\n  contents: read\n\n"),
+            "{name}: start from `contents: read`, widen it per job"
+        );
+        assert_eq!(
+            text.matches("uses: actions/checkout@").count(),
+            text.matches("persist-credentials: false").count(),
+            "{name}: a checkout must not leave its token behind"
+        );
+    }
 }
