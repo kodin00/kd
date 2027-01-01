@@ -107,6 +107,10 @@ run = "scripts/check-commits.sh"
 description = "Release build"
 run = "cargo build --release --locked"
 
+[tasks.ci]
+description = "Everything, in parallel. Coverage runs the tests"
+depends = ["lint", "coverage", "audit", "commits"]
+
 [tasks.install-hooks]
 description = "Use the hooks in .githooks"
 run = "git config core.hooksPath .githooks"
