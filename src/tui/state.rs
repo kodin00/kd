@@ -968,3 +968,613 @@ impl App {
         };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{Receiver, channel};
+
+    use ratatui::crossterm::event::{MouseButton, MouseEvent};
+
+    use super::*;
+    use crate::{event::ToolKind, tui::testing::*};
+
+    fn finish(error: Option<&str>) -> EngineEvent {
+        EngineEvent::TurnFinished {
+            error: error.map(str::to_string),
+        }
+    }
+
+    fn prompt(text: &str) -> Vec<UiAction> {
+        vec![UiAction::Prompt(text.into())]
+    }
+
+    fn request(app: &mut App, lane: LaneId, now: Instant) -> Receiver<Decision> {
+        let (reply, answer) = channel();
+        let request = PermissionRequest {
+            title: "Bash".into(),
+            detail: "ls\x1b[2K".into(),
+            kind: ToolKind::Execute,
+        };
+        app.on_event(
+            EngineEvent::Permission {
+                lane,
+                request,
+                reply,
+            },
+            now,
+        );
+        answer
+    }
+
+    const SCREEN: Rect = Rect::new(0, 0, 80, 24);
+
+    #[test]
+    fn a_prompt_starts_a_turn() {
+        let (mut app, now) = app();
+        assert!(app.is_fresh());
+        assert_eq!(send(&mut app, "  gas pol  ", now), prompt("  gas pol"));
+        assert!(app.composer.is_empty() && !app.is_fresh());
+        assert_eq!(app.mandor().status, Status::Working);
+        app.on_event(EngineEvent::TurnStarted, now + secs(1));
+        assert_eq!(app.turn.unwrap().since, now);
+        assert!(app.on_event(finish(None), now + secs(3)).is_empty());
+        assert!(app.turn.is_none());
+        let entries = &app.mandor().entries;
+        assert_eq!(entries.last().unwrap().item, Item::TurnEnd(secs(3)));
+        assert_eq!(app.mandor().elapsed(now + secs(99)), secs(3));
+        assert!(send(&mut app, "   ", now).is_empty());
+    }
+
+    #[test]
+    fn a_turn_the_engine_starts_counts_too() {
+        let (mut app, now) = app();
+        app.on_event(EngineEvent::TurnStarted, now);
+        assert!(app.turn.is_some());
+    }
+
+    #[test]
+    fn prompts_queue_and_go_out_one_by_one() {
+        let (mut app, now) = app();
+        send(&mut app, "one", now);
+        for text in ["two", "three", "four"] {
+            assert!(send(&mut app, text, now).is_empty());
+        }
+        press(&mut app, KeyCode::Up, now);
+        assert_eq!(app.composer.text(), "four");
+        app.composer.take();
+        assert_eq!(app.queue, ["two", "three"]);
+        assert_eq!(app.on_event(finish(None), now), prompt("two"));
+        assert!(app.turn.is_some());
+        assert_eq!(app.on_event(finish(None), now), prompt("three"));
+        assert!(app.on_event(finish(None), now).is_empty());
+    }
+
+    #[test]
+    fn nothing_starts_by_itself_after_a_stop_or_an_error() {
+        for error in [None, Some("rate limited")] {
+            let (mut app, now) = app();
+            send(&mut app, "one", now);
+            send(&mut app, "two", now);
+            app.composer.set("draft");
+            if error.is_none() {
+                assert_eq!(press(&mut app, KeyCode::Esc, now), [UiAction::Cancel]);
+                assert!(press(&mut app, KeyCode::Esc, now).is_empty());
+            }
+            assert!(app.on_event(finish(error), now).is_empty());
+            assert_eq!(app.composer.text(), "two\ndraft");
+            assert!(app.queue.is_empty());
+            let last = &app.mandor().entries.last().unwrap().item;
+            match error {
+                None => assert_eq!(*last, Item::Notice("Stopped.".into())),
+                Some(text) => assert_eq!(*last, Item::Error(text.into())),
+            }
+        }
+    }
+
+    #[test]
+    fn early_keys_cannot_answer_a_permission() {
+        let (mut app, now) = app();
+        open(&mut app, 1, "tukang", now);
+        let answer = request(&mut app, 1, now);
+        // Not on screen yet, no matter how long it took.
+        press(&mut app, KeyCode::Char('y'), now + secs(5));
+        app.presented(SCREEN, now + secs(5));
+        let shown = now + secs(5);
+        press(&mut app, KeyCode::Char('y'), shown + ms(100));
+        // Typing restarts the wait.
+        press(&mut app, KeyCode::Char('a'), shown + ms(350));
+        press(&mut app, KeyCode::Esc, shown + ms(600));
+        assert!(answer.try_recv().is_err());
+        // These never decide.
+        for code in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Tab] {
+            press(&mut app, code, shown + secs(1));
+        }
+        key(
+            &mut app,
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+            shown + secs(1),
+        );
+        assert!(answer.try_recv().is_err());
+        press(&mut app, KeyCode::Char('y'), shown + secs(1));
+        assert_eq!(answer.try_recv(), Ok(Decision::Once));
+        assert!(app.composer.is_empty());
+    }
+
+    #[test]
+    fn permissions_queue_and_each_has_its_own_wait() {
+        let (mut app, now) = app();
+        open(&mut app, 1, "tukang", now);
+        let answers = [1, 9, 0, 0].map(|lane| request(&mut app, lane, now));
+        assert_eq!(app.asks[0].role, "tukang");
+        assert_eq!(app.asks[1].role, "lane 9");
+        assert_eq!(app.asks[0].detail, "ls<U+001B>[2K");
+        let mut at = now;
+        for (code, want) in [
+            (KeyCode::Char('a'), Decision::Session),
+            (KeyCode::Char('n'), Decision::Deny),
+            (KeyCode::Esc, Decision::Deny),
+            (KeyCode::Char('Y'), Decision::Once),
+        ] {
+            app.presented(SCREEN, at);
+            let left = app.asks.len();
+            press(&mut app, code, at + secs(1));
+            // A double press does not reach the next one.
+            press(&mut app, code, at + secs(1));
+            assert_eq!(app.asks.len(), left - 1);
+            assert_eq!(answers[4 - left].try_recv(), Ok(want));
+            at += secs(1);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_prompt_cannot_be_answered() {
+        let (mut app, now) = app();
+        let answer = request(&mut app, 0, now);
+        app.presented(SCREEN, now);
+        app.presented(Rect::new(0, 0, 20, 5), now + secs(1));
+        press(&mut app, KeyCode::Char('y'), now + secs(2));
+        assert!(answer.try_recv().is_err());
+        assert_eq!(ctrl(&mut app, 'c', now + secs(2)), [UiAction::Cancel]);
+        assert_eq!(answer.try_recv(), Ok(Decision::Deny));
+    }
+
+    #[test]
+    fn prompts_of_a_finished_lane_disappear() {
+        let (mut app, now) = app();
+        send(&mut app, "go", now);
+        open(&mut app, 1, "tukang", now);
+        open(&mut app, 2, "pengawas", now);
+        let answers = [0, 1, 2].map(|lane| request(&mut app, lane, now));
+        close(&mut app, 1, LaneStatus::Failed, now);
+        app.on_event(finish(None), now);
+        assert_eq!(app.asks.len(), 1);
+        assert_eq!(app.asks[0].lane, 2);
+        assert!(answers[0].recv().is_err() && answers[1].recv().is_err());
+    }
+
+    #[test]
+    fn long_permissions_scroll() {
+        let (mut app, now) = app();
+        let _answer = request(&mut app, 0, now);
+        app.presented(SCREEN, now);
+        app.view.set(View {
+            modal_max: 10,
+            ..View::default()
+        });
+        let later = now + secs(1);
+        for (code, want) in [
+            (KeyCode::PageDown, 8),
+            (KeyCode::Down, 9),
+            (KeyCode::PageDown, 10),
+            (KeyCode::Up, 9),
+            (KeyCode::PageUp, 1),
+        ] {
+            press(&mut app, code, later);
+            assert_eq!(app.asks[0].scroll, want);
+        }
+        wheel(&mut app, MouseEventKind::ScrollDown, later);
+        assert_eq!(app.asks[0].scroll, 4);
+    }
+
+    #[test]
+    fn ctrl_c_stops_then_quits() {
+        let (mut app, now) = app();
+        send(&mut app, "go", now);
+        assert_eq!(ctrl(&mut app, 'c', now), [UiAction::Cancel]);
+        // The engine hangs: the same key still gets you out.
+        assert!(ctrl(&mut app, 'c', now).is_empty());
+        assert!(app.is_quit_armed(now));
+        press(&mut app, KeyCode::Char('x'), now);
+        assert!(ctrl(&mut app, 'c', now).is_empty());
+        assert!(ctrl(&mut app, 'c', now + secs(5)).is_empty());
+        app.presented(SCREEN, now + secs(6));
+        assert!(app.is_quit_armed(now + secs(6)));
+        assert_eq!(ctrl(&mut app, 'c', now + secs(6)), [UiAction::Quit]);
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn modes_change_only_when_the_engine_says_so() {
+        let (mut app, now) = app();
+        assert_eq!(
+            press(&mut app, KeyCode::BackTab, now),
+            [UiAction::SetMode(Mode::Edits)]
+        );
+        assert_eq!(app.mode, Mode::Ask);
+        app.on_event(EngineEvent::ModeChanged { mode: Mode::Yolo }, now);
+        assert_eq!(app.mode, Mode::Yolo);
+    }
+
+    #[test]
+    fn commands_run_or_explain() {
+        let (mut app, now) = app();
+        assert!(send(&mut app, "/help", now).is_empty());
+        assert!(
+            matches!(&app.mandor().entries.last().unwrap().item, Item::Notice(t) if t.contains("/undo"))
+        );
+        send(&mut app, "/theme kopi", now);
+        assert_eq!(app.theme.name, "kopi");
+        assert_eq!(send(&mut app, "/mcp", now), [UiAction::Show("mcp".into())]);
+        assert!(send(&mut app, "/wat", now).is_empty());
+        assert!(app.flash.as_deref().unwrap().contains("/wat"));
+        assert_eq!(app.composer.text(), "/wat");
+        press(&mut app, KeyCode::Backspace, now);
+        assert!(app.flash.is_none());
+        assert_eq!(send(&mut app, "/deploy now", now), prompt("/deploy now"));
+        send(&mut app, "/deploy later", now);
+        assert_eq!(app.queue, ["/deploy later"]);
+        assert!(send(&mut app, "/undo", now).is_empty());
+        assert!(app.flash.as_deref().unwrap().contains("still working"));
+        assert_eq!(send(&mut app, "/quit", now), [UiAction::Quit]);
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn a_new_session_forgets_everything() {
+        let (mut app, now) = app();
+        send(&mut app, "go", now);
+        open(&mut app, 1, "tukang", now);
+        agent(
+            &mut app,
+            1,
+            AgentEvent::Usage {
+                usage: Usage {
+                    input_tokens: 5,
+                    ..Usage::default()
+                },
+            },
+            now,
+        );
+        app.on_event(finish(None), now);
+        assert_eq!(app.usage().input_tokens, 5);
+        assert_eq!(send(&mut app, "/new", now), [UiAction::NewSession]);
+        assert!(app.is_fresh());
+        assert_eq!((app.lanes.len(), app.usage().input_tokens), (1, 0));
+        // Stragglers of the old session are ignored.
+        agent(&mut app, 1, AgentEvent::Text { text: "x".into() }, now);
+        close(&mut app, 1, LaneStatus::Done, now);
+        assert!(app.is_fresh());
+    }
+
+    #[test]
+    fn lanes_report_into_the_mandor_transcript() {
+        let (mut app, now) = app();
+        open(&mut app, 1, "tukang", now);
+        open(&mut app, 0, "mandor", now);
+        assert_eq!(app.mandor().model.as_deref(), Some("m1"));
+        close(&mut app, 1, LaneStatus::Done, now + secs(2));
+        close(&mut app, 0, LaneStatus::Done, now + secs(2));
+        let items: Vec<_> = app.mandor().entries.iter().map(|e| &e.item).collect();
+        assert!(matches!(items[1], Item::Sent { role, .. } if role == "tukang"));
+        assert!(matches!(items[2], Item::Back { took, .. } if *took == secs(2)));
+        assert_eq!(items.len(), 3);
+        assert_eq!(app.bench().len(), 1);
+        // The same worker gets a second job.
+        open(&mut app, 1, "tukang", now + secs(9));
+        assert_eq!(app.lanes.len(), 2);
+        assert_eq!(app.lane(1).unwrap().elapsed(now + secs(10)), secs(1));
+        assert!(matches!(
+            app.mandor().entries.last().unwrap().item,
+            Item::Sent { .. }
+        ));
+    }
+
+    #[test]
+    fn old_workers_retire_but_their_tokens_stay() {
+        let (mut app, now) = app();
+        for id in 1..=20 {
+            open(&mut app, id, "tukang", now);
+            agent(
+                &mut app,
+                id,
+                AgentEvent::Usage {
+                    usage: Usage {
+                        output_tokens: 1,
+                        ..Usage::default()
+                    },
+                },
+                now,
+            );
+            if id == 1 {
+                app.focus = 1;
+            }
+            close(&mut app, id, LaneStatus::Done, now);
+        }
+        assert_eq!(app.lanes.len(), MAX_CLOSED + 1);
+        assert!(app.lane(1).is_some() && app.lane(2).is_none());
+        assert_eq!(app.usage().output_tokens, 20);
+    }
+
+    #[test]
+    fn tab_walks_the_crew_and_esc_returns() {
+        let (mut app, now) = app();
+        press(&mut app, KeyCode::Tab, now);
+        assert_eq!(app.focus, MANDOR);
+        for id in 1..=3 {
+            open(&mut app, id, "tukang", now);
+        }
+        close(&mut app, 1, LaneStatus::Done, now);
+        let order: Vec<_> = app.board().iter().map(|lane| lane.id).collect();
+        assert_eq!(order, [0, 2, 3, 1]);
+        press(&mut app, KeyCode::Tab, now);
+        assert_eq!(app.focused().id, 2);
+        app.composer.set("text");
+        press(&mut app, KeyCode::Tab, now);
+        assert_eq!(app.focus, 2);
+        ctrl(&mut app, 'o', now);
+        assert_eq!(app.focus, 3);
+        assert!(press(&mut app, KeyCode::Esc, now).is_empty());
+        assert_eq!(app.focus, MANDOR);
+        app.focus = 3;
+        press(&mut app, KeyCode::Enter, now);
+        assert_eq!(app.focus, MANDOR);
+    }
+
+    #[test]
+    fn scrolling_holds_its_place_until_end() {
+        let (mut app, now) = app();
+        app.view.set(View {
+            height: 10,
+            max_top: 50,
+            modal_max: 0,
+        });
+        press(&mut app, KeyCode::PageUp, now);
+        assert_eq!(app.mandor().scroll, Scroll::At(42));
+        wheel(&mut app, MouseEventKind::ScrollUp, now);
+        assert_eq!(app.mandor().scroll, Scroll::At(39));
+        agent(&mut app, 0, AgentEvent::Text { text: "x".into() }, now);
+        assert_eq!(app.mandor().scroll, Scroll::At(39));
+        press(&mut app, KeyCode::End, now);
+        assert_eq!(app.mandor().scroll, Scroll::Follow);
+        for _ in 0..9 {
+            press(&mut app, KeyCode::PageUp, now);
+        }
+        assert_eq!(app.mandor().scroll, Scroll::At(0));
+        app.composer.set("ab");
+        press(&mut app, KeyCode::Left, now);
+        press(&mut app, KeyCode::End, now);
+        assert_eq!(app.mandor().scroll, Scroll::At(0));
+        key(&mut app, KeyCode::End, KeyModifiers::CONTROL, now);
+        assert_eq!(app.mandor().scroll, Scroll::Follow);
+        press(&mut app, KeyCode::PageUp, now);
+        press(&mut app, KeyCode::PageDown, now);
+        assert_eq!(app.mandor().scroll, Scroll::Follow);
+    }
+
+    #[test]
+    fn the_popup_completes() {
+        let (mut app, now) = app();
+        type_text(&mut app, "/", now);
+        press(&mut app, KeyCode::Up, now);
+        press(&mut app, KeyCode::Down, now);
+        press(&mut app, KeyCode::Down, now);
+        assert_eq!(app.picked, 1);
+        // `/mode` needs a value, so Enter only fills it in.
+        assert!(press(&mut app, KeyCode::Enter, now).is_empty());
+        assert_eq!(app.composer.text(), "/mode ");
+        press(&mut app, KeyCode::Tab, now);
+        assert_eq!(app.composer.text(), "/mode plan");
+        assert!(app.popup().is_empty());
+        assert_eq!(
+            press(&mut app, KeyCode::Enter, now),
+            [UiAction::SetMode(Mode::Plan)]
+        );
+        // A command that takes nothing runs on the first Enter.
+        type_text(&mut app, "/us", now);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter, now),
+            [UiAction::Show("usage".into())]
+        );
+        type_text(&mut app, "/us", now);
+        press(&mut app, KeyCode::Esc, now);
+        assert!(app.popup().is_empty());
+        assert!(press(&mut app, KeyCode::Enter, now).is_empty());
+        assert!(app.flash.is_some());
+    }
+
+    #[test]
+    fn editing_keys_reach_the_composer() {
+        let (mut app, now) = app();
+        let none = KeyModifiers::NONE;
+        let (ctrl, alt) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
+        for (start, code, mods, typed) in [
+            ("a b", KeyCode::Backspace, none, "a |"),
+            ("a b", KeyCode::Backspace, alt, "a |"),
+            ("a b", KeyCode::Char('w'), ctrl, "a |"),
+            ("a b", KeyCode::Char('u'), ctrl, "|"),
+            ("a b", KeyCode::Home, none, "|a b"),
+            ("a b", KeyCode::Char('a'), ctrl, "|a b"),
+            ("a b", KeyCode::Char('e'), ctrl, "a b|"),
+            ("a b", KeyCode::Left, ctrl, "a |b"),
+            ("a b", KeyCode::Char('b'), alt, "a |b"),
+            ("a b", KeyCode::Right, none, "a b|"),
+            ("a b", KeyCode::Right, ctrl, "a b|"),
+            ("a b", KeyCode::Char('f'), alt, "a b|"),
+            ("a b", KeyCode::Char('k'), ctrl, "a b|"),
+            ("a b", KeyCode::Delete, none, "a b|"),
+            ("a b", KeyCode::Enter, alt, "a b\n|"),
+            ("a b", KeyCode::Char('j'), ctrl, "a b\n|"),
+            ("a b", KeyCode::Char('@'), ctrl | alt, "a b@|"),
+            ("a b", KeyCode::Char('z'), ctrl, "a b|"),
+            ("a b", KeyCode::F(5), none, "a b|"),
+            ("a\nb", KeyCode::Up, none, "a|\nb"),
+            ("a\nb", KeyCode::Down, none, "a\nb|"),
+        ] {
+            app.composer.set(start);
+            key(&mut app, code, mods, now);
+            app.composer.insert("|");
+            assert_eq!(app.composer.text(), typed, "{code:?} {mods:?}");
+        }
+        ctrl_t(&mut app, now);
+        assert!(app.show_thoughts);
+    }
+
+    fn ctrl_t(app: &mut App, now: Instant) {
+        ctrl(app, 't', now);
+    }
+
+    #[test]
+    fn other_input_only_redraws_when_it_matters() {
+        let (mut app, now) = app();
+        let mut input = |event| app.on_input(&event, now).is_some();
+        assert!(input(Event::Paste("a\nb".into())));
+        assert!(input(Event::Resize(1, 1)));
+        assert!(!input(Event::FocusGained));
+        assert!(!input(Event::Mouse(mouse(MouseEventKind::Moved))));
+        assert!(!input(Event::Mouse(mouse(MouseEventKind::Down(
+            MouseButton::Left
+        )))));
+        let mut release = KeyEvent::from(KeyCode::Char('x'));
+        release.kind = KeyEventKind::Release;
+        assert!(!input(Event::Key(release)));
+        assert!(input(Event::Key(KeyEvent::from(KeyCode::Char('c')))));
+        assert_eq!(app.composer.text(), "a\nbc");
+        let _answer = request(&mut app, 0, now);
+        app.on_input(&Event::Paste("y".into()), now);
+        assert_eq!(app.composer.text(), "a\nbc");
+    }
+
+    fn mouse(kind: MouseEventKind) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn wheel(app: &mut App, kind: MouseEventKind, now: Instant) {
+        app.on_input(&Event::Mouse(mouse(kind)), now);
+    }
+
+    #[test]
+    fn streams_join_and_tools_settle() {
+        let (mut app, now) = app();
+        let tool = |id: &str, detail: &str| AgentEvent::ToolStart {
+            id: id.into(),
+            name: "Edit".into(),
+            detail: detail.into(),
+        };
+        let end = |id: &str, ok| AgentEvent::ToolEnd { id: id.into(), ok };
+        for event in [
+            AgentEvent::Session {
+                native_id: "s".into(),
+            },
+            AgentEvent::Model {
+                name: "opus 5".into(),
+            },
+            AgentEvent::Thought { text: "h".into() },
+            AgentEvent::Thought { text: "m".into() },
+            AgentEvent::Text {
+                text: "a\x1b".into(),
+            },
+            AgentEvent::Text {
+                text: "[31mb".into(),
+            },
+            tool("1", ""),
+            tool("1", "src/\x1b[1mmain.rs"),
+            tool("2", "left open"),
+            end("1", true),
+            end("nope", true),
+            AgentEvent::Image {
+                path: "a.png".into(),
+            },
+            AgentEvent::Notice { text: "n".into() },
+        ] {
+            agent(&mut app, 0, event, now);
+        }
+        app.on_event(finish(Some("boom")), now);
+        let items: Vec<_> = app
+            .mandor()
+            .entries
+            .iter()
+            .skip(1)
+            .map(|e| &e.item)
+            .collect();
+        let tool = |id: &str, detail: &str, ok| Item::Tool {
+            id: id.into(),
+            name: "Edit".into(),
+            detail: detail.into(),
+            ok: Some(ok),
+        };
+        assert_eq!(
+            items,
+            [
+                &Item::Thought("hm".into()),
+                &Item::Text("a\x1b[31mb".into()),
+                &tool("1", "src/main.rs", true),
+                &tool("2", "left open", false),
+                &Item::Image("a.png".into()),
+                &Item::Notice("n".into()),
+                &Item::Error("boom".into()),
+            ]
+        );
+        assert_eq!(app.mandor().model.as_deref(), Some("opus 5"));
+    }
+
+    #[test]
+    fn the_crew_can_be_reseated() {
+        let (mut app, now) = app();
+        let crew = vec![
+            ("mandor".into(), "kiro:auto/high".into()),
+            ("odd".into(), "llama".into()),
+        ];
+        app.on_event(EngineEvent::CrewChanged { crew }, now);
+        assert_eq!(app.mandor().provider, ProviderId::Kiro);
+        assert_eq!(app.mandor().model.as_deref(), Some("auto"));
+        assert_eq!(app.bench().len(), 1);
+        app.on_event(EngineEvent::CrewChanged { crew: vec![] }, now);
+        assert_eq!(app.mandor().provider, ProviderId::Kiro);
+    }
+
+    #[test]
+    fn motion_stops_when_nothing_happens() {
+        let (mut app, now) = app();
+        assert!(app.frame_interval(now).is_some());
+        let later = now + SPLASH;
+        assert_eq!(app.splash(later), None);
+        assert_eq!(app.frame_interval(later), None);
+        send(&mut app, "go", later);
+        assert!(app.frame_interval(later).is_some());
+        let _answer = request(&mut app, 0, later);
+        assert_eq!(app.frame_interval(later), Some(ms(50)));
+        app.presented(SCREEN, later);
+        assert_eq!(app.frame_interval(later + secs(1)), Some(ms(250)));
+        app.on_event(finish(None), later);
+        assert_eq!(app.frame_interval(later), None);
+        ctrl(&mut app, 'c', later);
+        assert!(app.frame_interval(later).is_some());
+        app.presented(SCREEN, later + secs(3));
+        assert_eq!(app.frame_interval(later + secs(3)), None);
+    }
+
+    #[test]
+    fn any_key_skips_the_splash() {
+        let (mut app, now) = app();
+        assert!(app.splash(now).is_some());
+        press(&mut app, KeyCode::Char('g'), now);
+        assert!(app.splash(now).is_none());
+        assert_eq!(app.composer.text(), "g");
+    }
+}

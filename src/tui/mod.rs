@@ -4,6 +4,8 @@ mod command;
 mod composer;
 mod markdown;
 mod state;
+#[cfg(test)]
+mod testing;
 mod text;
 mod theme;
 
