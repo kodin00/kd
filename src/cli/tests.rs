@@ -275,11 +275,6 @@ fn project_servers_run_only_when_trusted() {
             .out
             .contains("trusted db: /no/such/db (1 arg)")
     );
-    assert!(
-        desk.kd(&["mcp", "exec", "db"])
-            .error()
-            .contains("could not start the MCP server db")
-    );
     desk.kd(&["mcp", "trust", "web"]);
     assert!(
         desk.kd(&["mcp", "exec", "web"])

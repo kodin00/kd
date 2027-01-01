@@ -426,23 +426,28 @@ impl App<'_> {
                 )?;
                 Ok(())
             }
-            Mcp::Exec { name } => Err(self.become_server(&name)),
+            Mcp::Exec { name } => {
+                // Replaces kd, so this only returns when it failed.
+                let error = self.server(&name)?.exec();
+                Err(error).with_context(|| format!("could not start the MCP server {name}"))
+            }
         }
     }
 
-    /// Replaces kd with a server. Returns only when that failed.
-    fn become_server(&self, name: &str) -> anyhow::Error {
+    /// The command of a trusted server.
+    fn server(&self, name: &str) -> Result<Command> {
         let server = catalog::discover(&self.paths)
             .0
             .into_iter()
-            .find(|server| server.name == name && server.trusted);
-        match server.map(|server| server.transport) {
-            Some(Transport::Stdio { command, args, env }) => {
-                let error = Command::new(&command).args(args).envs(env).exec();
-                anyhow::Error::new(error).context(format!("could not start the MCP server {name}"))
+            .find(|server| server.name == name && server.trusted)
+            .with_context(|| format!("no trusted MCP server is called {name}"))?;
+        match server.transport {
+            Transport::Stdio { command, args, env } => {
+                let mut process = Command::new(command);
+                process.args(args).envs(env);
+                Ok(process)
             }
-            Some(Transport::Http { .. }) => anyhow::anyhow!("{name} is not a local server"),
-            None => anyhow::anyhow!("no trusted MCP server is called {name}"),
+            Transport::Http { .. } => bail!("{name} is not a local server"),
         }
     }
 
