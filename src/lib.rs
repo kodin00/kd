@@ -5,5 +5,6 @@ pub mod config;
 pub mod event;
 pub mod mcp;
 pub mod paths;
+pub mod process;
 pub mod skills;
 pub mod tui;
