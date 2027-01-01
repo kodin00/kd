@@ -7,5 +7,6 @@ pub mod git;
 pub mod mcp;
 pub mod paths;
 pub mod process;
+pub mod provider;
 pub mod skills;
 pub mod tui;
