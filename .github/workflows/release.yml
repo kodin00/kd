@@ -113,3 +113,20 @@ jobs:
           files: dist/*
           fail_on_unmatched_files: true
           generate_release_notes: true
+
+  # What a user types, on every platform that has a build.
+  install:
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    name: install (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: The one-liner installs the prebuilt binary
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/install.sh" | sh | tee install.log
+          grep -q "Checksum matches" install.log
+          [ "$("$HOME/.local/bin/kd" --version)" = "kd ${GITHUB_REF_NAME#v}" ]
