@@ -2,14 +2,19 @@
 
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{
+    Terminal,
+    backend::TestBackend,
+    buffer::Buffer,
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+};
 
 use crate::{
     config::{Mode, ProviderId},
     event::{AgentEvent, EngineEvent, LaneId, LaneStatus, UiAction},
 };
 
-use super::{Boot, state::App, theme::Depth};
+use super::{Boot, render::render, state::App, theme::Depth};
 
 pub fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
@@ -89,4 +94,24 @@ pub fn close(app: &mut App, lane: LaneId, status: LaneStatus, now: Instant) {
         },
         now,
     );
+}
+
+/// Draws one frame.
+pub fn frame(app: &App, width: u16, height: u16, now: Instant) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| render(app, frame, now))
+        .unwrap()
+        .buffer
+        .clone()
+}
+
+/// Draws one frame and returns its text.
+pub fn screen(app: &App, width: u16, height: u16, now: Instant) -> String {
+    let buffer = frame(app, width, height, now);
+    buffer
+        .content
+        .chunks(width.into())
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>() + "\n")
+        .collect()
 }

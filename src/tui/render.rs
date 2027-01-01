@@ -395,3 +395,206 @@ fn status(app: &App, area: Rect, buf: &mut Buffer) {
         put(buf, area, x, area.y, &Line::styled(hint, ink(theme.faint)));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{crossterm::event::KeyCode, style::Color};
+
+    use super::*;
+    use crate::{
+        event::{AgentEvent, EngineEvent, PermissionRequest, ToolKind, Usage},
+        tui::{state::SPLASH, testing::*, theme::Depth},
+    };
+
+    #[test]
+    fn no_size_panics() {
+        let (mut app, now) = app();
+        let sizes = || {
+            (1..14).flat_map(|w| (1..14).map(move |h| (w, h))).chain([
+                (300, 1),
+                (1, 100),
+                (99, 24),
+                (100, 9),
+                (100, 10),
+                (100, 30),
+            ])
+        };
+        for (w, h) in sizes() {
+            screen(&app, w, h, now + SPLASH / 2);
+        }
+        send(&mut app, "go", now);
+        for id in 1..6 {
+            open(&mut app, id, "tukang", now);
+        }
+        agent(
+            &mut app,
+            0,
+            AgentEvent::Text {
+                text: "# hi\n```rust\nfn a() {}\n```\n- 日本語 x".into(),
+            },
+            now,
+        );
+        for text in ["a", "b", "c", "d"] {
+            send(&mut app, text, now);
+        }
+        for text in ["/", "日本語\nmore\nlines", "/wat"] {
+            app.composer.set(text);
+            for (w, h) in sizes() {
+                screen(&app, w, h, now);
+            }
+        }
+        let (reply, _answer) = std::sync::mpsc::channel();
+        let request = PermissionRequest {
+            title: "t".into(),
+            detail: "d\n".repeat(50),
+            kind: ToolKind::Other,
+        };
+        app.on_event(
+            EngineEvent::Permission {
+                lane: 1,
+                request,
+                reply,
+            },
+            now,
+        );
+        for (w, h) in sizes() {
+            screen(&app, w, h, now);
+        }
+    }
+
+    #[test]
+    fn the_status_line_has_the_essentials() {
+        let (mut app, now) = app();
+        let usage = Usage {
+            input_tokens: 12_000,
+            output_tokens: 340,
+            cached_tokens: 0,
+            cost_usd: Some(0.5),
+        };
+        agent(&mut app, 0, AgentEvent::Usage { usage }, now);
+        let text = screen(&app, 120, 30, now);
+        let status = text.lines().last().unwrap();
+        for part in [
+            " ASK ",
+            "claude:opus",
+            "↑12.0k ↓340",
+            "$0.50",
+            "warung",
+            "/ commands",
+            "Shift+Tab mode",
+        ] {
+            assert!(status.contains(part), "{part}: {status}");
+        }
+        let text = screen(&app, 50, 20, now);
+        assert!(!text.lines().last().unwrap().contains("commands"));
+    }
+
+    #[test]
+    fn yolo_is_loud() {
+        let (mut app, now) = app();
+        app.mode = Mode::Yolo;
+        assert!(screen(&app, 120, 30, now).contains("YOLO: RUNS EVERYTHING WITHOUT ASKING"));
+        assert!(screen(&app, 60, 20, now).contains("▲ YOLO ▲"));
+        let border = frame(&app, 60, 20, now)[(0, 16)].clone();
+        assert_eq!(border.symbol(), "╭");
+        assert_eq!(border.fg, app.theme.err.mix(app.theme.bg, 0.25).into());
+    }
+
+    #[test]
+    fn the_line_above_the_composer_tells_what_is_going_on() {
+        let (mut app, now) = app();
+        let info = |app: &App, at| info_line(app, at).map(|line| line.to_string());
+        assert_eq!(info(&app, now), None);
+        ctrl(&mut app, 'c', now);
+        assert!(info(&app, now).unwrap().contains("Ctrl+C again to quit"));
+        send(&mut app, "/wat", now);
+        assert!(info(&app, now).unwrap().contains("unknown command /wat"));
+        send(&mut app, "go", now);
+        assert!(
+            info(&app, now + secs(3))
+                .unwrap()
+                .contains("0:03  Esc to stop")
+        );
+        press(&mut app, KeyCode::Esc, now);
+        assert!(info(&app, now).unwrap().contains("Stopping the crew"));
+    }
+
+    #[test]
+    fn queued_prompts_are_visible() {
+        let (mut app, now) = app();
+        for text in ["one", "two\nlines", "three"] {
+            send(&mut app, text, now);
+        }
+        let text = screen(&app, 80, 24, now);
+        assert!(text.contains("queued two lines") && text.contains("queued three"));
+        assert!(text.contains("it queues up"));
+    }
+
+    #[test]
+    fn completions_float_above_the_composer() {
+        let (mut app, now) = app();
+        type_text(&mut app, "/", now);
+        for _ in 0..9 {
+            press(&mut app, KeyCode::Down, now);
+        }
+        let text = screen(&app, 80, 24, now);
+        assert!(text.contains(" ◢ /theme"), "{text}");
+        assert!(text.contains("Change the colours") && !text.contains("/help"));
+    }
+
+    #[test]
+    fn the_cursor_follows_the_text_and_hides_behind_a_modal() {
+        let (mut app, now) = app();
+        let cursor = |app: &App| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 20)).unwrap();
+            terminal.draw(|frame| render(app, frame, now)).unwrap();
+            let backend = terminal.backend();
+            (backend.cursor_visible(), backend.cursor_position())
+        };
+        app.composer.set("halo");
+        assert_eq!(cursor(&app), (true, (8, 17).into()));
+        app.composer.set("a\nb\nc\nd\ne\nf\ng\nh");
+        assert_eq!(cursor(&app).1, (5, 17).into());
+        let (reply, _answer) = std::sync::mpsc::channel();
+        let request = PermissionRequest {
+            title: "t".into(),
+            detail: "d".into(),
+            kind: ToolKind::Other,
+        };
+        app.on_event(
+            EngineEvent::Permission {
+                lane: 0,
+                request,
+                reply,
+            },
+            now,
+        );
+        assert!(!cursor(&app).0);
+    }
+
+    #[test]
+    fn colour_depth_and_themes_apply_to_the_whole_frame() {
+        let (mut app, now) = app();
+        for theme in ["neon-jakarta", "batik", "kopi"] {
+            send(&mut app, &format!("/theme {theme}"), now);
+            let bg = app.theme.bg.into();
+            assert_eq!(frame(&app, 120, 30, now)[(1, 25)].bg, bg);
+        }
+        app.depth = Depth::Ansi256;
+        let rgb = |color| matches!(color, Color::Rgb(..));
+        assert!(
+            frame(&app, 120, 30, now)
+                .content
+                .iter()
+                .all(|cell| !rgb(cell.fg) && !rgb(cell.bg))
+        );
+        app.depth = Depth::Mono;
+        assert!(
+            frame(&app, 120, 30, now)
+                .content
+                .iter()
+                .all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset)
+        );
+    }
+}
