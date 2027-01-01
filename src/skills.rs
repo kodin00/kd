@@ -1,6 +1,7 @@
 //! Skills installed for other harnesses, shared with the whole crew.
 
 mod frontmatter;
+mod plugins;
 
 use std::{
     collections::BTreeMap,
@@ -53,6 +54,8 @@ pub struct Skill {
 struct Root {
     dir: PathBuf,
     source: &'static str,
+    /// Plugin skills are named `plugin:skill`.
+    prefix: Option<String>,
     /// Files must really live below this directory, symlinks included. Keeps a cloned repository
     /// from linking `SKILL.md` to a private file and having it read into a prompt.
     confine: Option<PathBuf>,
@@ -63,6 +66,7 @@ impl Root {
         Self {
             dir,
             source,
+            prefix: None,
             confine: None,
         }
     }
@@ -133,6 +137,7 @@ fn roots(paths: &Paths) -> Vec<Root> {
         .collect();
     roots.push(Root::user(paths.config.join("skills"), "kd"));
     roots.push(Root::user(paths.claude.join("skills"), "claude"));
+    roots.extend(plugins::roots(paths));
     roots.extend([
         Root::user(paths.codex.join("skills"), "codex"),
         Root::user(paths.home.join(".agents/skills"), "codex"),
@@ -193,7 +198,10 @@ fn read_skill(root: &Root, path: PathBuf) -> Option<Skill> {
         .filter(|name| name.chars().count() <= MAX_NAME_CHARS)
         .or_else(|| dir_name(&path))?;
     Some(Skill {
-        name,
+        name: match &root.prefix {
+            Some(prefix) => format!("{prefix}:{name}"),
+            None => name,
+        },
         description: doc
             .description
             .unwrap_or_else(|| frontmatter::first_paragraph(doc.body)),
