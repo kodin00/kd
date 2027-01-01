@@ -71,8 +71,14 @@ impl Acp {
 
     fn provider_args(&self) -> &'static [&'static str] {
         match self.launch.provider {
-            // `--auth-method=cli` keeps access tokens inside Kiro.
-            ProviderId::Kiro => &["acp", "--agent-engine=v3", "--auth-method=cli"],
+            // `--auth-method=cli` keeps access tokens inside Kiro. A trusted workspace would start
+            // the repository's own hooks and MCP servers; kd passes on the ones the user trusts.
+            ProviderId::Kiro => &[
+                "acp",
+                "--agent-engine=v3",
+                "--auth-method=cli",
+                "--workspace-trust=untrusted",
+            ],
             _ => &["acp"],
         }
     }
@@ -774,7 +780,7 @@ say() {{ printf '%s\n' "$1"; }}
             fs::read_to_string(dir.path().join("project/args.txt"))
                 .unwrap()
                 .trim(),
-            "acp --agent-engine=v3 --auth-method=cli"
+            "acp --agent-engine=v3 --auth-method=cli --workspace-trust=untrusted"
         );
         assert_eq!(
             log[2]["params"],
