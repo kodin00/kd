@@ -114,6 +114,12 @@ impl Claude {
     }
 }
 
+/// `mcp__mail__send` as `mail send`, and any other tool as it is.
+fn label(name: &str) -> String {
+    name.strip_prefix("mcp__")
+        .map_or_else(|| name.to_string(), |rest| rest.replacen("__", " ", 1))
+}
+
 fn definition(server: &McpServer) -> Value {
     match &server.transport {
         Transport::Stdio { command, args, env } => {
@@ -272,7 +278,7 @@ impl Turn<'_> {
                     if self.tools.insert(id.clone()) {
                         self.host.emit(AgentEvent::ToolStart {
                             id,
-                            name: block["name"].as_str().unwrap_or("tool").to_string(),
+                            name: label(block["name"].as_str().unwrap_or("tool")),
                             detail: describe(&block["input"]),
                         });
                     }
@@ -340,7 +346,7 @@ impl Turn<'_> {
             _ => describe(input),
         };
         match self.host.ask(PermissionRequest {
-            title: name.to_string(),
+            title: label(name),
             detail,
             kind,
         }) {
@@ -522,11 +528,9 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
             ask("mcp__mail__send", r#"{"name":"hi","to":"all"}"#)
         );
         turn(dir.path(), &body, Mode::Ask, &host).unwrap();
-        assert!(
-            host.asked.lock().unwrap()[0]
-                .detail
-                .contains("\"to\":\"all\"")
-        );
+        let asked = host.asked.lock().unwrap();
+        assert_eq!(asked[0].title, "mail send");
+        assert!(asked[0].detail.contains("\"to\":\"all\""));
     }
 
     #[test]
