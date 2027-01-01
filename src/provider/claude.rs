@@ -179,6 +179,8 @@ impl Agent for Claude {
         let result = Turn {
             host,
             streamed: false,
+            wrote: false,
+            stopping: false,
             spoke: false,
             spent: &mut self.spent,
             tools: HashSet::new(),
@@ -199,6 +201,10 @@ struct Turn<'a> {
     host: &'a dyn Host,
     /// Whether the current message already arrived as deltas.
     streamed: bool,
+    /// The current message already has text in it.
+    wrote: bool,
+    /// kd asked Claude Code to stop, so its counters no longer say how fast it was.
+    stopping: bool,
     /// Any reply text reached the user this turn.
     spoke: bool,
     spent: &'a mut f64,
@@ -227,6 +233,7 @@ impl Turn<'_> {
                     });
                 }
                 interrupted = Some(Instant::now());
+                self.stopping = true;
             }
             if interrupted.is_some_and(|at: Instant| at.elapsed() > INTERRUPT_GRACE) {
                 return Ok(Reply {
@@ -291,6 +298,7 @@ impl Turn<'_> {
             Some("message_start") => {
                 self.usage = event["message"]["usage"].clone();
                 self.meter = Meter::default();
+                self.wrote = false;
                 self.meter.wrote(now);
             }
             Some("message_delta") => {
@@ -304,7 +312,8 @@ impl Turn<'_> {
                 self.meter.wrote(now);
                 let usage = std::mem::take(&mut self.usage);
                 let written = usage["output_tokens"].as_u64().unwrap_or(0);
-                if let Some(tokens_per_second) = self.meter.finish(written) {
+                let speed = self.meter.finish(written);
+                if let Some(tokens_per_second) = speed.filter(|_| !self.stopping) {
                     self.host.emit(AgentEvent::Speed { tokens_per_second });
                 }
                 // A message that looped on the server adds its rounds up; the last one counts.
@@ -358,16 +367,17 @@ impl Turn<'_> {
         let delta = &event["delta"];
         if let Some(text) = delta["text"].as_str() {
             self.streamed = true;
+            self.wrote = true;
             self.spoke = true;
             self.host.emit(AgentEvent::Text {
                 text: text.to_string(),
             });
-        } else if let Some(text) = delta["thinking"].as_str() {
+        } else if let Some(text) = delta["thinking"].as_str().filter(|text| !text.is_empty()) {
             self.host.emit(AgentEvent::Thought {
                 text: text.to_string(),
             });
         } else if event["type"] == "content_block_start"
-            && event["index"] != 0
+            && self.wrote
             && event["content_block"]["type"] == "text"
         {
             self.host.emit(AgentEvent::Text {
@@ -642,6 +652,16 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
         let dir = tempfile::tempdir().unwrap();
         let start = r#"{"input_tokens":2,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":1}"#;
         let looped = r#"{"input_tokens":9999,"output_tokens":60,"iterations":[{"input_tokens":9000},{"input_tokens":3,"cache_read_input_tokens":2000,"output_tokens":50}]}"#;
+        // Thinking that Claude Code keeps to itself, and then text that is the first of its message.
+        let silent = [
+            r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":""}}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}"#,
+        ]
+        .map(|event| {
+            format!(r#"echo '{{"type":"stream_event","parent_tool_use_id":null,"event":{event}}}'"#)
+        })
+        .join("\n");
         let body = [
             "read p".to_string(),
             INIT.into(),
@@ -654,7 +674,7 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
             ),
             step(r#""sub""#, "sleep 0.3", start, r#"{"output_tokens":77}"#),
             // Too quick to say how fast.
-            step("null", ":", start, looped),
+            step("null", &silent, start, looped),
             DONE.into(),
         ]
         .join("\n");
@@ -663,6 +683,10 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
         let seen = |claude: &mut Claude| {
             let host = Recorder::new(Decision::Deny);
             claude.turn("hi", Mode::Yolo, &host).unwrap();
+            assert_eq!(host.text(), "hi");
+            assert!(!host.has(&AgentEvent::Thought {
+                text: String::new()
+            }));
             let (mut contexts, mut speeds) = (Vec::new(), Vec::new());
             for event in host.events.into_inner().unwrap() {
                 match event {
