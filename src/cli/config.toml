@@ -3,9 +3,6 @@
 # What the crew may do without asking: plan, ask, edits or yolo.
 mode = "ask"
 
-# neon-jakarta and its friends. `/theme` lists them.
-theme = "neon-jakarta"
-
 # How many workers may run at once.
 max_parallel = 4
 

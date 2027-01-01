@@ -1,4 +1,4 @@
-//! Puts a frame together: header, conversation, crew board, composer and status line.
+//! Puts a frame together: conversation, crew box, composer and status line.
 
 use std::time::Instant;
 
@@ -6,45 +6,48 @@ use ratatui::{
     Frame,
     buffer::Buffer,
     layout::Rect,
-    style::{Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
-    widgets::{Clear, Widget},
+    widgets::{Block, BorderType, Clear, Widget},
 };
 
 use crate::{config::Mode, event::MANDOR};
 
 use super::{
-    board::{self, outline, spinner, verb},
-    modal, splash,
-    state::App,
-    text::{clock, count, put, truncate, width},
-    theme::{chip, glyph, ink},
+    crew, modal,
+    state::{App, Item, Status},
+    text::{Fold, clean, clock, count, put, truncate, width, wrap},
+    theme::{BLACK, ERR, FG, LILAC, MUTED, PURPLE, WARN, bold, ink, selected},
     transcript,
 };
 
-/// From this width on, the crew board gets its own column.
-const WIDE: u16 = 100;
 const MAX_POPUP: usize = 8;
 const MAX_QUEUE: usize = 3;
+const SPINNER: [&str; 8] = ["⣷", "⣯", "⣟", "⡿", "⢿", "⣻", "⣽", "⣾"];
 
-/// Where everything goes. Empty rectangles mean there is no room.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// Where everything goes, top to bottom. Empty rectangles mean there is no room.
+#[derive(Debug, Clone, Copy)]
 struct Areas {
-    header: Rect,
+    /// The crew on narrow windows.
     strip: Rect,
     body: Rect,
-    board: Rect,
+    /// The crew on wide ones, in the top right corner of the body.
+    crew: Option<Rect>,
     queue: Rect,
     info: Rect,
     composer: Rect,
     status: Rect,
 }
 
+/// Whether the composer has a border at this height.
+const fn boxed(area: Rect) -> bool {
+    area.height >= 9
+}
+
 fn areas(app: &App, area: Rect, composer_rows: usize, info: bool) -> Areas {
     let h = area.height;
-    let wide = area.width >= WIDE && h >= 10;
     let status = u16::from(h >= 3);
-    let border = if h >= 9 { 2 } else { 0 };
+    let border = if boxed(area) { 2 } else { 0 };
     let rows = (composer_rows.min(8) as u16).clamp(1, (h / 4).max(1));
     let composer = (rows + border).min(h);
     let info = u16::from(info && h >= 6);
@@ -53,44 +56,20 @@ fn areas(app: &App, area: Rect, composer_rows: usize, info: bool) -> Areas {
     } else {
         0
     };
-    let header = u16::from(h >= 8);
-    let strip = u16::from(!wide && h >= 10);
-
-    let row = |y: u16, height: u16| Rect::new(area.x, area.y + y, area.width, height);
-    let mut bottom = h - status;
-    let status = row(bottom, status);
-    bottom = bottom.saturating_sub(composer);
+    let body = h.saturating_sub(status + composer + info + queue);
+    let row = |y: u16, height: u16| Rect::new(area.x, area.y + y.min(h), area.width, height);
     let mut out = Areas {
-        header: row(0, header),
-        strip: row(header, strip),
-        status,
-        composer: row(bottom, composer),
-        ..Areas::default()
+        strip: row(0, 0),
+        body: row(0, body),
+        crew: crew::place(app, row(0, body)),
+        queue: row(body, queue),
+        info: row(body + queue, info),
+        composer: row(body + queue + info, composer),
+        status: row(h - status, status),
     };
-    bottom = bottom.saturating_sub(info);
-    out.info = row(bottom, info);
-    bottom = bottom.saturating_sub(queue);
-    out.queue = row(bottom, queue);
-    let top = header + strip;
-    out.body = row(top.min(h), bottom.saturating_sub(top));
-    if wide {
-        let board = (area.width / 3).clamp(32, 42);
-        let left = area.width - board;
-        // The board runs the full height down to the status line.
-        out.board = Rect::new(
-            area.x + left,
-            area.y + header,
-            board,
-            h - header - out.status.height,
-        );
-        for part in [
-            &mut out.body,
-            &mut out.queue,
-            &mut out.info,
-            &mut out.composer,
-        ] {
-            part.width = left;
-        }
+    if out.crew.is_none() && app.lanes.len() > 1 && body >= 4 {
+        out.strip = row(0, 1);
+        out.body = row(2, body - 2);
     }
     out
 }
@@ -98,59 +77,49 @@ fn areas(app: &App, area: Rect, composer_rows: usize, info: bool) -> Areas {
 /// Draws the whole interface.
 pub fn render(app: &App, frame: &mut Frame, now: Instant) {
     let area = frame.area();
-    let theme = &app.theme;
-    let inner = usize::from(area.width).saturating_sub(5);
-    let room = if area.width >= WIDE {
-        inner - usize::from((area.width / 3).clamp(32, 42))
-    } else {
-        inner
-    };
+    // Borders and padding on both sides, and the mark in front of the text.
+    let chrome = if boxed(area) { 6 } else { 2 };
+    let room = usize::from(area.width).saturating_sub(chrome);
     let (rows, cursor) = app.composer.layout(room);
     let info = info_line(app, now);
     let at = areas(app, area, rows.len(), info.is_some());
     let buf = frame.buffer_mut();
-    buf.set_style(area, theme.base());
+    buf.set_style(area, ink(FG).bg(BLACK));
 
-    header(app, at.header, buf, now);
     if at.strip.height > 0 {
-        board::strip(app, at.strip, buf, now);
+        crew::strip(app, at.strip, buf);
     }
     if app.is_fresh() {
-        splash::welcome(app, at.body, buf, app.splash(now).unwrap_or(1.0));
+        welcome(app, at.body, buf);
     } else {
-        let air = u16::from(at.body.height >= 16);
+        // Text stays left of the crew box, and off the line above the composer.
+        let taken = at.crew.map_or(0, |crew| crew.width + 1);
+        let air = u16::from(at.body.height >= 8);
         let pane = Rect::new(
             at.body.x + 1.min(at.body.width),
-            at.body.y + air,
-            at.body.width.saturating_sub(2),
-            at.body.height - 2 * air,
+            at.body.y,
+            at.body.width.saturating_sub(2 + taken),
+            at.body.height - air,
         );
-        transcript::draw(app, app.focused(), pane, buf, now);
+        transcript::draw(app, app.focused(), pane, buf);
     }
-    if at.board.width > 0 {
-        board::draw(app, at.board, buf, now);
+    if let Some(rect) = at.crew {
+        crew::draw(app, rect, buf, now);
     }
     for (y, text) in (at.queue.y..at.queue.bottom()).zip(&app.queue) {
-        let line = Line::from(vec![
-            Span::styled("  » queued ", ink(theme.sweep[1])),
-            Span::styled(
-                truncate(
-                    &text.replace('\n', " "),
-                    usize::from(at.queue.width).saturating_sub(12),
-                ),
-                ink(theme.muted),
-            ),
-        ]);
+        let room = usize::from(at.queue.width).saturating_sub(10);
+        let text = truncate(&text.replace('\n', " "), room);
+        let line = Line::styled(format!(" queued  {text}"), ink(MUTED));
         put(buf, at.queue, at.queue.x, y, &line);
     }
     if let Some(line) = info {
-        put(buf, at.info, at.info.x, at.info.y, &line);
+        put(buf, at.info, at.info.x + 1, at.info.y, &line);
     }
     let cursor = composer(app, at.composer, buf, &rows, cursor);
-    popup(app, at, buf);
+    popup(app, at.composer, buf);
     status(app, at.status, buf);
     modal::draw(app, area, buf, now);
-    app.depth.apply(buf, theme);
+    app.depth.apply(buf);
     if let Some(cursor) = cursor
         && app.asks.is_empty()
     {
@@ -158,87 +127,71 @@ pub fn render(app: &App, frame: &mut Frame, now: Instant) {
     }
 }
 
-/// The logo chip, where you are, and a parang strip that flows while the crew works.
-fn header(app: &App, area: Rect, buf: &mut Buffer, now: Instant) {
-    if area.height == 0 {
-        return;
-    }
-    let theme = &app.theme;
-    let mut spans = vec![
-        Span::styled(" k", chip(theme, theme.sweep(0.0))),
-        Span::styled("d ", chip(theme, theme.sweep(0.3))),
-        Span::raw(" "),
+/// The screen before the first prompt.
+fn welcome(app: &App, area: Rect, buf: &mut Buffer) {
+    let quiet = |text: String| Line::styled(text, ink(MUTED));
+    let mut lines = vec![
+        Line::default(),
+        Line::from(vec![
+            Span::styled("kd", bold(LILAC)),
+            Span::styled("  KerjainDong", bold(FG)),
+        ]),
+        quiet(app.project.clone()),
+        Line::default(),
     ];
-    if app.focus == MANDOR {
-        spans.push(Span::styled(
-            truncate(&app.project, 32),
-            ink(theme.fg).add_modifier(Modifier::BOLD),
-        ));
-    } else {
-        let lane = app.focused();
-        let color = theme.provider(lane.provider);
-        spans.push(Span::styled("mandor ▸ ", ink(theme.muted)));
-        spans.push(Span::styled(
-            format!("{} {}", glyph(lane.provider), lane.role),
-            ink(color).add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled("  Esc goes back", ink(theme.muted)));
+    let names = app.crew.iter().map(|(role, _)| width(role)).max();
+    let names = names.unwrap_or(0);
+    lines.extend(app.crew.iter().map(|(role, spec)| {
+        Line::from(vec![
+            Span::styled(format!("{role:<names$}   "), ink(FG)),
+            Span::styled(spec.clone(), ink(MUTED)),
+        ])
+    }));
+    lines.push(Line::default());
+    let room = usize::from(area.width.saturating_sub(4)).min(90);
+    for entry in &app.mandor().entries {
+        if let Item::Notice(text) = &entry.item {
+            let text = Span::styled(clean(text).replace('\n', " "), ink(WARN));
+            let mark = [Span::styled("! ", ink(WARN))];
+            lines.extend(wrap(&[text], room, &mark, &[Span::raw("  ")], Fold::Words));
+            lines.push(Line::default());
+        }
     }
-    spans.push(Span::raw(" "));
-    let line = Line::from(spans);
-    put(buf, area, area.x, area.y, &line);
-    let drift = if app.turn.is_some() {
-        app.clock(now).as_secs_f32() * 0.35
-    } else {
-        0.0
-    };
-    let dull = if app.turn.is_some() { 0.15 } else { 0.5 };
-    let wide = f32::from(area.width.max(1));
-    for x in area.x + line.width() as u16..area.right() {
-        let t = f32::from(x - area.x) / wide;
-        let symbol = if x % 2 == 0 { "◢" } else { "◤" };
-        let color = theme.wave(t * 0.5 - drift).mix(theme.bg, dull);
-        put(buf, area, x, area.y, &Line::styled(symbol, ink(color)));
+    lines.push(quiet(
+        "Type a job and press Enter. / lists the commands.".into(),
+    ));
+    for (y, line) in (area.y..area.bottom()).zip(&lines) {
+        put(buf, area, area.x + 2, y, line);
     }
 }
 
-/// One line above the composer: an error, the quit warning or what the mandor is up to.
+/// One line above the composer: an error, the quit warning, the worker on screen or the turn.
 fn info_line(app: &App, now: Instant) -> Option<Line<'static>> {
-    let theme = &app.theme;
     if let Some(error) = &app.flash {
-        let style = ink(theme.err).add_modifier(Modifier::BOLD);
-        return Some(Line::styled(format!("  ✗ {error}"), style));
+        return Some(Line::styled(format!("✗ {error}"), bold(ERR)));
     }
     if app.is_quit_armed(now) {
-        let style = ink(theme.warn).add_modifier(Modifier::BOLD);
-        return Some(Line::styled("  Press Ctrl+C again to quit", style));
+        return Some(Line::styled("Press Ctrl+C again to quit", bold(WARN)));
     }
-    let turn = app.turn?;
-    let spin = Span::styled(
-        format!("  {} ", spinner(app, now)),
-        ink(theme.wave(app.clock(now).as_secs_f32() * 0.35)),
-    );
-    if turn.cancelling {
-        return Some(Line::from(vec![
-            spin,
-            Span::styled("Stopping the crew", ink(theme.warn)),
-        ]));
+    let lane = app.focused();
+    let working = lane.status == Status::Working;
+    let (text, hint) = if app.turn.is_some_and(|turn| turn.cancelling) {
+        ("Stopping the crew".to_string(), "")
+    } else if lane.id != MANDOR {
+        (format!("{}  {}", lane.role, lane.seat()), "Esc goes back")
+    } else if app.turn.is_some() {
+        ("Working".to_string(), "Esc to stop")
+    } else {
+        return None;
+    };
+    let mut spans = Vec::new();
+    if working {
+        let frame = (app.clock(now).as_millis() / 90) as usize % SPINNER.len();
+        spans.push(Span::styled(format!("{} ", SPINNER[frame]), ink(LILAC)));
     }
-    let time = clock(now.saturating_duration_since(turn.since));
-    let word = format!("{}…", verb(app.mandor(), now));
-    let mut spans = vec![spin];
-    // A light runs along the verb.
-    let head = (app.clock(now).as_millis() / 90) as usize % (word.chars().count() + 6);
-    for (i, c) in word.chars().enumerate() {
-        let heat = 1.0 - (head.abs_diff(i) as f32 / 3.0).min(1.0);
-        let color = theme.sweep[1].mix(theme.fg, heat);
-        spans.push(Span::styled(
-            c.to_string(),
-            ink(color).add_modifier(Modifier::BOLD),
-        ));
-    }
-    spans.push(Span::styled(format!("  {time}"), ink(theme.muted)));
-    spans.push(Span::styled("  Esc to stop", ink(theme.faint)));
+    spans.push(Span::styled(text, ink(FG)));
+    let time = clock(lane.elapsed(now));
+    spans.push(Span::styled(format!("  {time}  {hint}"), ink(MUTED)));
     Some(Line::from(spans))
 }
 
@@ -250,88 +203,64 @@ fn composer(
     rows: &[String],
     cursor: (usize, usize),
 ) -> Option<(u16, u16)> {
-    let theme = &app.theme;
-    let boxed = area.height >= 3;
-    let text = if boxed {
+    let mut text = area;
+    if area.height >= 3 {
         let yolo = app.mode == Mode::Yolo;
-        outline(buf, area, |at| {
-            // The sweep runs left to right on both long edges.
-            let t = if at < 0.5 { at * 2.0 } else { 2.0 - at * 2.0 };
-            let color = if yolo { theme.err } else { theme.sweep(t) };
-            color.mix(theme.bg, 0.25)
-        });
-        Rect::new(
-            area.x + 2,
-            area.y + 1,
-            area.width.saturating_sub(4),
-            area.height - 2,
-        )
-    } else {
-        area
-    };
-    let text = text.intersection(area);
-    put(
-        buf,
-        text,
-        text.x,
-        text.y,
-        &Line::styled("❯", ink(theme.sweep[0]).add_modifier(Modifier::BOLD)),
-    );
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(ink(if yolo { ERR } else { PURPLE }))
+            .render(area, buf);
+        let w = area.width.saturating_sub(4);
+        text = Rect::new(area.x + 2, area.y + 1, w, area.height - 2).intersection(area);
+    }
+    put(buf, text, text.x, text.y, &Line::styled("❯", bold(LILAC)));
     let height = usize::from(text.height);
     let first = (cursor.0 + 1).saturating_sub(height);
     let x = text.x + 2;
     if app.composer.is_empty() {
         let hint = if app.turn.is_some() {
-            "Keep typing, it queues up for the mandor"
+            "Keep typing, it queues up"
         } else {
             "What needs doing?"
         };
-        put(buf, text, x, text.y, &Line::styled(hint, ink(theme.faint)));
+        put(buf, text, x, text.y, &Line::styled(hint, ink(MUTED)));
     }
     for (y, row) in (text.y..).zip(rows.iter().skip(first).take(height)) {
-        put(buf, text, x, y, &Line::styled(row.as_str(), ink(theme.fg)));
+        put(buf, text, x, y, &Line::styled(row.as_str(), ink(FG)));
     }
     let at = (x + cursor.1 as u16, text.y + (cursor.0 - first) as u16);
     text.contains(at.into()).then_some(at)
 }
 
 /// Completions, floating over the conversation.
-fn popup(app: &App, at: Areas, buf: &mut Buffer) {
+fn popup(app: &App, composer: Rect, buf: &mut Buffer) {
     let choices = app.popup();
-    let room = usize::from(at.composer.y.saturating_sub(at.header.bottom()));
-    let rows = choices.len().min(MAX_POPUP).min(room);
+    let rows = choices.len().min(MAX_POPUP).min(composer.y.into());
     if rows == 0 {
         return;
     }
-    let theme = &app.theme;
     let area = Rect::new(
-        at.composer.x + 1.min(at.composer.width),
-        at.composer.y - rows as u16,
-        at.composer.width.saturating_sub(2).min(72),
+        composer.x + 1.min(composer.width),
+        composer.y - rows as u16,
+        composer.width.saturating_sub(2).min(72),
         rows as u16,
     );
     Clear.render(area, buf);
-    buf.set_style(area, Style::new().bg(theme.raised.into()));
+    buf.set_style(area, ink(FG).bg(BLACK));
     let names = choices.iter().map(|c| width(&c.insert)).max().unwrap_or(0);
     let names = names.min(28);
     let first = (app.picked + 1).saturating_sub(rows);
     for (y, (n, choice)) in (area.y..).zip(choices.iter().enumerate().skip(first).take(rows)) {
-        let picked = n == app.picked;
-        let style = if picked {
-            buf.set_style(
-                Rect::new(area.x, y, area.width, 1),
-                chip(theme, theme.sweep[1]),
-            );
-            chip(theme, theme.sweep[1])
-        } else {
-            ink(theme.fg)
-        };
-        let about = if picked { style } else { ink(theme.muted) };
-        let name = truncate(choice.insert.trim_end(), names);
+        let (mut name, mut about) = (ink(FG), ink(MUTED));
+        if n == app.picked {
+            buf.set_style(Rect::new(area.x, y, area.width, 1), selected());
+            name = selected();
+            about = selected().remove_modifier(Modifier::BOLD);
+        }
+        let insert = truncate(choice.insert.trim_end(), names);
         let line = Line::from(vec![
-            Span::styled(if picked { " ◢ " } else { "   " }, style),
-            Span::styled(format!("{name:<names$}  "), style),
-            Span::styled(choice.about.clone(), about.remove_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {insert:<names$}  "), name),
+            Span::styled(choice.about.clone(), about),
         ]);
         put(buf, area, area.x, y, &line);
     }
@@ -342,57 +271,41 @@ fn status(app: &App, area: Rect, buf: &mut Buffer) {
     if area.height == 0 {
         return;
     }
-    let theme = &app.theme;
-    let color = theme.mode(app.mode);
-    let label = match app.mode {
-        Mode::Yolo if area.width >= WIDE => {
-            " ▲ YOLO: RUNS EVERYTHING WITHOUT ASKING ▲ ".to_string()
+    let mode = match app.mode {
+        Mode::Yolo => {
+            let text = if area.width >= 90 {
+                " YOLO: RUNS EVERYTHING WITHOUT ASKING "
+            } else {
+                " YOLO "
+            };
+            Span::styled(text, bold(BLACK).bg(ERR))
         }
-        Mode::Yolo => " ▲ YOLO ▲ ".to_string(),
-        mode => format!(" {} ", mode.id().to_uppercase()),
+        mode => Span::styled(format!(" {mode} "), selected()),
     };
-    let lead = app.mandor();
-    let model = lead.model.as_deref().map(|model| format!(":{model}"));
-    let mut parts = vec![
-        Span::styled(label, chip(theme, color)),
-        Span::styled(
-            format!("  {} ", glyph(lead.provider)),
-            ink(theme.provider(lead.provider)),
-        ),
-        Span::styled(
-            format!("{}{}", lead.provider, model.unwrap_or_default()),
-            ink(theme.fg),
-        ),
-    ];
+    let mut facts = vec![app.mandor().seat()];
     let usage = app.usage();
     if usage.input_tokens + usage.output_tokens > 0 {
-        parts.push(Span::styled(
-            format!(
-                "  ↑{} ↓{}",
-                count(usage.input_tokens),
-                count(usage.output_tokens)
-            ),
-            ink(theme.muted),
+        facts.push(format!(
+            "↑{} ↓{}",
+            count(usage.input_tokens),
+            count(usage.output_tokens)
         ));
     }
     if let Some(cost) = usage.cost_usd {
-        parts.push(Span::styled(format!("  ${cost:.2}"), ink(theme.sweep[1])));
+        facts.push(format!("${cost:.2}"));
     }
-    parts.push(Span::styled(
-        format!("  {}", truncate(&app.project, 24)),
-        ink(theme.faint),
-    ));
-    let line = Line::from(parts);
+    facts.push(truncate(&app.project, 24));
+    let facts = Span::styled(format!("  {}", facts.join("  ")), ink(MUTED));
+    let line = Line::from(vec![mode, facts]);
     put(buf, area, area.x, area.y, &line);
-    let hints = ["/ commands", "Shift+Tab mode", "Tab crew", "^T thinking"];
     let mut x = area.right();
-    for hint in hints {
+    for hint in ["/ commands", "Shift+Tab mode", "Tab crew"] {
         let size = width(hint) as u16 + 2;
         if x < area.x + line.width() as u16 + size + 2 {
             break;
         }
         x -= size;
-        put(buf, area, x, area.y, &Line::styled(hint, ink(theme.faint)));
+        put(buf, area, x, area.y, &Line::styled(hint, ink(MUTED)));
     }
 }
 
@@ -403,7 +316,7 @@ mod tests {
     use super::*;
     use crate::{
         event::{AgentEvent, EngineEvent, PermissionRequest, ToolKind, Usage},
-        tui::{state::SPLASH, testing::*, theme::Depth},
+        tui::{testing::*, theme::Depth},
     };
 
     #[test]
@@ -420,7 +333,7 @@ mod tests {
             ])
         };
         for (w, h) in sizes() {
-            screen(&app, w, h, now + SPLASH / 2);
+            screen(&app, w, h, now);
         }
         send(&mut app, "go", now);
         for id in 1..6 {
@@ -475,7 +388,7 @@ mod tests {
         let text = screen(&app, 120, 30, now);
         let status = text.lines().last().unwrap();
         for part in [
-            " ASK ",
+            " ask ",
             "claude:opus",
             "↑12.0k ↓340",
             "$0.50",
@@ -494,10 +407,10 @@ mod tests {
         let (mut app, now) = app();
         app.mode = Mode::Yolo;
         assert!(screen(&app, 120, 30, now).contains("YOLO: RUNS EVERYTHING WITHOUT ASKING"));
-        assert!(screen(&app, 60, 20, now).contains("▲ YOLO ▲"));
+        assert!(screen(&app, 60, 20, now).contains(" YOLO "));
         let border = frame(&app, 60, 20, now)[(0, 16)].clone();
         assert_eq!(border.symbol(), "╭");
-        assert_eq!(border.fg, app.theme.err.mix(app.theme.bg, 0.25).into());
+        assert_eq!(border.fg, ERR);
     }
 
     #[test]
@@ -526,7 +439,7 @@ mod tests {
             send(&mut app, text, now);
         }
         let text = screen(&app, 80, 24, now);
-        assert!(text.contains("queued two lines") && text.contains("queued three"));
+        assert!(text.contains("queued  two lines") && text.contains("queued  three"));
         assert!(text.contains("it queues up"));
     }
 
@@ -538,8 +451,8 @@ mod tests {
             press(&mut app, KeyCode::Down, now);
         }
         let text = screen(&app, 80, 24, now);
-        assert!(text.contains(" ◢ /theme"), "{text}");
-        assert!(text.contains("Change the colours") && !text.contains("/help"));
+        assert!(text.contains("/quit"), "{text}");
+        assert!(!text.contains("/help"));
     }
 
     #[test]
@@ -574,13 +487,42 @@ mod tests {
     }
 
     #[test]
-    fn colour_depth_and_themes_apply_to_the_whole_frame() {
-        let (mut app, now) = app();
-        for theme in ["neon-jakarta", "batik", "kopi"] {
-            send(&mut app, &format!("/theme {theme}"), now);
-            let bg = app.theme.bg.into();
-            assert_eq!(frame(&app, 120, 30, now)[(1, 25)].bg, bg);
+    fn the_first_screen_introduces_the_crew() {
+        let (app, now) = app();
+        let text = screen(&app, 80, 24, now);
+        for part in [
+            "kd  KerjainDong",
+            "warung",
+            "mandor     claude:opus",
+            "tukang     antigravity:neon",
+            "! boot warning",
+            "press Enter",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
         }
+    }
+
+    #[test]
+    fn a_full_row_in_the_composer_is_not_clipped() {
+        let (mut app, now) = app();
+        for (w, h, room) in [(40, 20, 34), (40, 8, 38)] {
+            for rows in [1, 2] {
+                app.composer.set(&"#".repeat(room * rows - 1));
+                let text = screen(&app, w, h, now);
+                assert_eq!(text.matches('#').count(), room * rows - 1, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn colour_depth_applies_to_the_whole_frame() {
+        let (mut app, now) = app();
+        assert!(
+            frame(&app, 120, 30, now)
+                .content
+                .iter()
+                .all(|cell| matches!(cell.bg, BLACK | PURPLE))
+        );
         app.depth = Depth::Ansi256;
         let rgb = |color| matches!(color, Color::Rgb(..));
         assert!(

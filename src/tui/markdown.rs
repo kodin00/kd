@@ -7,7 +7,7 @@ use ratatui::{
 
 use super::{
     text::{Fold, wrap},
-    theme::{Rgb, Theme, ink},
+    theme::{FG, LILAC, MUTED, RULE, bold, ink},
 };
 
 /// Lines longer than this are data, not prose, and are not searched for marks.
@@ -15,7 +15,7 @@ const MAX_INLINE: usize = 8192;
 
 /// Renders already cleaned text to lines of at most `width` cells.
 #[must_use]
-pub fn render(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut fence: Option<Fence> = None;
     for raw in text.trim_end().lines() {
@@ -24,20 +24,16 @@ pub fn render(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
             if body.starts_with(&open.marker) && body.trim_end().trim_matches('`').is_empty() {
                 fence = None;
             } else {
-                out.extend(code_line(raw, &open.lang, width, theme));
+                out.extend(code_line(raw, &open.lang, width));
             }
         } else if let Some(open) = Fence::open(body) {
             if !open.lang.is_empty() {
-                let label = Span::styled(
-                    open.lang.clone(),
-                    ink(theme.faint).add_modifier(Modifier::ITALIC),
-                );
-                let lines = wrap(&[label], width, &[gutter(theme)], &[], Fold::Anywhere);
-                out.extend(lines.into_iter().map(|line| line.style(surface(theme))));
+                let label = Span::styled(open.lang.clone(), ink(MUTED));
+                out.extend(wrap(&[label], width, &[gutter()], &[], Fold::Anywhere));
             }
             fence = Some(open);
         } else {
-            out.extend(prose(raw, width, theme));
+            out.extend(prose(raw, width));
         }
     }
     out
@@ -59,86 +55,65 @@ impl Fence {
     }
 }
 
-fn surface(theme: &Theme) -> Style {
-    Style::new().bg(theme.panel.into())
+fn gutter() -> Span<'static> {
+    Span::styled("│ ", ink(RULE))
 }
 
-fn gutter(theme: &Theme) -> Span<'static> {
-    Span::styled("▎ ", ink(theme.sweep[2].mix(theme.bg, 0.35)))
-}
-
-fn code_line(raw: &str, lang: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    let bar = [gutter(theme)];
+fn code_line(raw: &str, lang: &str, width: usize) -> Vec<Line<'static>> {
     let spans = if lang == "diff" {
-        vec![diff_line(raw, theme)]
+        vec![diff_line(raw)]
     } else {
-        highlight(raw, theme)
+        highlight(raw)
     };
-    wrap(&spans, width, &bar, &bar, Fold::Anywhere)
-        .into_iter()
-        .map(|line| line.style(surface(theme)))
-        .collect()
+    wrap(&spans, width, &[gutter()], &[gutter()], Fold::Anywhere)
 }
 
-/// Colours one line of a unified diff.
+/// One line of a unified diff: additions bright, the rest quiet, hunks in the accent.
 #[must_use]
-pub fn diff_line(raw: &str, theme: &Theme) -> Span<'static> {
-    let color = match raw.as_bytes() {
-        [b'+', b'+', b'+', ..] | [b'-', b'-', b'-', ..] => theme.fg,
-        [b'+', ..] => theme.ok,
-        [b'-', ..] => theme.err,
-        [b'@', b'@', ..] => theme.sweep[2],
-        _ => theme.muted,
+pub fn diff_line(raw: &str) -> Span<'static> {
+    let color = match raw.as_bytes().first() {
+        Some(b'+') => FG,
+        Some(b'@') => LILAC,
+        _ => MUTED,
     };
     Span::styled(raw.to_string(), ink(color))
 }
 
-fn prose(raw: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+fn prose(raw: &str, width: usize) -> Vec<Line<'static>> {
     let body = raw.trim_start();
     let pad = Span::raw(" ".repeat((raw.len() - body.len()).min(12)));
-    let base = ink(theme.fg);
+    let base = ink(FG);
     let line = |first: Vec<Span<'static>>, text: &str, style: Style| {
         let size: usize = first.iter().map(Span::width).sum();
         let rest = [Span::raw(" ".repeat(size))];
-        wrap(
-            &inline(text, style, theme),
-            width,
-            &first,
-            &rest,
-            Fold::Words,
-        )
+        wrap(&inline(text, style), width, &first, &rest, Fold::Words)
     };
     if body.is_empty() {
         return vec![Line::default()];
     }
-    if let Some((level, title)) = heading(body) {
-        let color = theme.sweep(level as f32 * 0.22);
-        let mark = Span::styled(if level == 0 { "◢◤ " } else { "◢ " }, ink(color));
-        return line(vec![mark], title, ink(color).add_modifier(Modifier::BOLD));
+    if let Some(title) = heading(body) {
+        return line(vec![], title, bold(LILAC));
     }
     if is_rule(body) {
-        return vec![Line::styled("─".repeat(width), ink(theme.line))];
+        return vec![Line::styled("─".repeat(width), ink(RULE))];
     }
     if let Some(quote) = body.strip_prefix('>') {
-        let bar = [Span::styled("│ ", ink(theme.faint))];
-        let style = ink(theme.muted).add_modifier(Modifier::ITALIC);
-        let spans = inline(quote.trim_start(), style, theme);
-        return wrap(&spans, width, &bar, &bar, Fold::Words);
+        let spans = inline(quote.trim_start(), ink(MUTED));
+        return wrap(&spans, width, &[gutter()], &[gutter()], Fold::Words);
     }
     if let Some((mark, rest)) = bullet(body) {
-        let mark = Span::styled(mark, ink(theme.sweep[1]));
+        let mark = Span::styled(mark, ink(MUTED));
         return line(vec![pad, mark], rest, base);
     }
     if body.starts_with('|') {
-        return wrap(&inline(raw, base, theme), width, &[], &[], Fold::Anywhere);
+        return wrap(&inline(raw, base), width, &[], &[], Fold::Anywhere);
     }
     line(vec![pad], body, base)
 }
 
-fn heading(line: &str) -> Option<(usize, &str)> {
+fn heading(line: &str) -> Option<&str> {
     let title = line.trim_start_matches('#');
-    let level = line.len() - title.len();
-    ((1..=6).contains(&level) && title.starts_with(' ')).then(|| (level - 1, title.trim()))
+    ((1..=6).contains(&(line.len() - title.len())) && title.starts_with(' ')).then(|| title.trim())
 }
 
 fn is_rule(line: &str) -> bool {
@@ -168,7 +143,7 @@ fn bullet(line: &str) -> Option<(String, &str)> {
 }
 
 /// Bold, italic, code and links. Unclosed marks stay as typed.
-fn inline(text: &str, base: Style, theme: &Theme) -> Vec<Span<'static>> {
+fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
     if text.len() > MAX_INLINE {
         return vec![Span::styled(text.to_string(), base)];
     }
@@ -176,7 +151,7 @@ fn inline(text: &str, base: Style, theme: &Theme) -> Vec<Span<'static>> {
     let mut plain = String::new();
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        if let Some((spans, used)) = marked(rest, &plain, base, theme) {
+        if let Some((spans, used)) = marked(rest, &plain, base) {
             if !plain.is_empty() {
                 out.push(Span::styled(std::mem::take(&mut plain), base));
             }
@@ -193,12 +168,7 @@ fn inline(text: &str, base: Style, theme: &Theme) -> Vec<Span<'static>> {
     out
 }
 
-fn marked(
-    rest: &str,
-    before: &str,
-    base: Style,
-    theme: &Theme,
-) -> Option<(Vec<Span<'static>>, usize)> {
+fn marked(rest: &str, before: &str, base: Style) -> Option<(Vec<Span<'static>>, usize)> {
     let between = |open: &str, close: &str| {
         let body = rest.strip_prefix(open)?;
         let end = body.find(close)?;
@@ -208,11 +178,10 @@ fn marked(
     if !ticks.is_empty()
         && let Some((code, used)) = between(&ticks, &ticks)
     {
-        let style = ink(theme.sweep[2].mix(theme.fg, 0.25)).bg(theme.raised.into());
-        return Some((vec![Span::styled(code.to_string(), style)], used));
+        return Some((vec![Span::styled(code.to_string(), ink(LILAC))], used));
     }
-    if let Some((bold, used)) = between("**", "**") {
-        return Some((inline(bold, base.add_modifier(Modifier::BOLD), theme), used));
+    if let Some((strong, used)) = between("**", "**") {
+        return Some((inline(strong, base.add_modifier(Modifier::BOLD)), used));
     }
     // `2 * 3 * 4` is arithmetic, not emphasis.
     if let Some((italic, used)) = between("*", "*")
@@ -233,146 +202,62 @@ fn marked(
             base.add_modifier(Modifier::UNDERLINED),
         )];
         if url != label {
-            spans.push(Span::styled(format!(" ({url})"), ink(theme.faint)));
+            spans.push(Span::styled(format!(" ({url})"), ink(MUTED)));
         }
         return Some((spans, used + end + 1));
     }
     None
 }
 
-/// Language-agnostic colouring: strings, numbers, comments and the keywords most languages share.
-fn highlight(raw: &str, theme: &Theme) -> Vec<Span<'static>> {
-    let comment = ink(theme.faint).add_modifier(Modifier::ITALIC);
-    let soft = |color: Rgb| ink(color.mix(theme.fg, 0.2));
+/// Quiet comments and accented keywords, for any language.
+fn highlight(raw: &str) -> Vec<Span<'static>> {
     let mut out: Vec<Span<'static>> = Vec::new();
     let mut rest = raw;
     while let Some(c) = rest.chars().next() {
-        let fresh = out.is_empty() || out.iter().all(|s| s.content.trim().is_empty());
+        let fresh = raw[..raw.len() - rest.len()].trim().is_empty();
         if rest.starts_with("//") || (c == '#' && (fresh || rest.starts_with("# "))) {
-            out.push(Span::styled(rest.to_string(), comment));
+            out.push(Span::styled(rest.to_string(), ink(MUTED)));
             break;
         }
-        let (len, style) = if c == '"' || c == '\'' {
-            match rest[1..].find(c) {
-                Some(end) => (end + 2, soft(theme.ok)),
-                None => (1, ink(theme.fg)),
-            }
-        } else if c.is_alphanumeric() || c == '_' {
-            let len = rest
-                .find(|c: char| !c.is_alphanumeric() && c != '_')
-                .unwrap_or(rest.len());
-            let word = &rest[..len];
-            let style = if c.is_ascii_digit() {
-                soft(theme.sweep[1])
-            } else if KEYWORDS.contains(&word) {
-                soft(theme.sweep[0]).add_modifier(Modifier::BOLD)
-            } else if rest[len..].starts_with(['(', '!']) {
-                soft(theme.sweep[2])
-            } else {
-                ink(theme.fg)
-            };
-            (len, style)
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let (len, color) = if c == '"' || c == '\'' {
+            // Quoted text is skipped whole, so `"https://"` does not start a comment.
+            (rest[1..].find(c).map_or(1, |end| end + 2), FG)
+        } else if word(c) {
+            let len = rest.find(|c| !word(c)).unwrap_or(rest.len());
+            let keyword = KEYWORDS.split(' ').any(|k| k == &rest[..len]);
+            (len, if keyword { LILAC } else { FG })
         } else {
-            let len = rest
-                .find(|c: char| c.is_alphanumeric() || matches!(c, '_' | '"' | '\'' | '/' | '#'))
-                .filter(|len| *len > 0)
-                .unwrap_or(c.len_utf8());
-            (len, ink(theme.muted))
+            (c.len_utf8(), FG)
         };
-        out.push(Span::styled(rest[..len].to_string(), style));
+        out.push(Span::styled(rest[..len].to_string(), ink(color)));
         rest = &rest[len..];
     }
     out
 }
 
-const KEYWORDS: &[&str] = &[
-    "as",
-    "async",
-    "await",
-    "break",
-    "case",
-    "catch",
-    "class",
-    "const",
-    "continue",
-    "def",
-    "do",
-    "elif",
-    "else",
-    "enum",
-    "except",
-    "export",
-    "extends",
-    "false",
-    "finally",
-    "fn",
-    "for",
-    "from",
-    "func",
-    "function",
-    "if",
-    "impl",
-    "import",
-    "in",
-    "interface",
-    "let",
-    "loop",
-    "match",
-    "mod",
-    "mut",
-    "new",
-    "nil",
-    "None",
-    "null",
-    "package",
-    "pass",
-    "pub",
-    "raise",
-    "return",
-    "self",
-    "Self",
-    "static",
-    "struct",
-    "super",
-    "switch",
-    "this",
-    "throw",
-    "trait",
-    "true",
-    "True",
-    "False",
-    "try",
-    "type",
-    "undefined",
-    "use",
-    "var",
-    "void",
-    "where",
-    "while",
-    "with",
-    "yield",
-];
+const KEYWORDS: &str = "as async await break case catch class const continue def do elif else enum except export \
+    extends false finally fn for from func function if impl import in interface let loop match \
+    mod mut new nil None null package pass pub raise return self Self static struct super \
+    switch this throw trait true True False try type undefined use var void where while with \
+    yield";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn theme() -> Theme {
-        Theme::named("")
-    }
-
     fn plain(text: &str, width: usize) -> Vec<String> {
-        render(text, width, &theme())
+        render(text, width)
             .iter()
             .map(ToString::to_string)
             .collect()
     }
 
     fn style_of(text: &str, part: &str) -> Style {
-        render(text, 80, &theme())
+        render(text, 80)
             .iter()
             .flat_map(|line| line.spans.clone())
-            .find(|span| span.content == part)
+            .find(|span| span.content.contains(part))
             .unwrap_or_else(|| panic!("no span {part:?}"))
             .style
     }
@@ -383,8 +268,8 @@ mod tests {
         assert_eq!(
             plain(text, 12),
             [
-                "◢◤ Big",
-                "◢ Small",
+                "Big",
+                "Small",
                 "",
                 "• one",
                 "  • two",
@@ -413,7 +298,7 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::ITALIC)
         );
-        assert_eq!(style_of(text, "code").bg, Some(theme().raised.into()));
+        assert_eq!(style_of(text, "code").fg, Some(LILAC));
         assert_eq!(
             plain(text, 90),
             ["a bold and slanted code docs (https://kd.dev) 2 * 3 * 4 **open"]
@@ -436,65 +321,56 @@ mod tests {
         assert_eq!(
             plain(text, 40),
             [
-                "▎ rust",
-                "▎ fn main() {",
-                "▎     let x = 42; // jawaban",
-                "▎ }",
+                "│ rust",
+                "│ fn main() {",
+                "│     let x = 42; // jawaban",
+                "│ }",
                 "after"
             ]
         );
-        assert!(style_of(text, "fn").add_modifier.contains(Modifier::BOLD));
-        assert_ne!(style_of(text, "main").fg, style_of(text, "x").fg);
-        assert_ne!(style_of(text, "42").fg, style_of(text, "x").fg);
-        assert!(
-            style_of(text, "// jawaban")
-                .add_modifier
-                .contains(Modifier::ITALIC)
-        );
+        assert_eq!(style_of(text, "fn").fg, Some(LILAC));
+        assert_eq!(style_of(text, "main").fg, Some(FG));
+        assert_eq!(style_of(text, "// jawaban").fg, Some(MUTED));
     }
 
     #[test]
     fn unfinished_and_nested_fences() {
-        assert_eq!(plain("```\nhalf \"way", 20), ["▎ half \"way"]);
+        assert_eq!(plain("```\nhalf \"way", 20), ["│ half \"way"]);
         assert_eq!(
             plain("````md\n```\nx\n```\n````\ndone", 20),
-            ["▎ md", "▎ ```", "▎ x", "▎ ```", "done"]
+            ["│ md", "│ ```", "│ x", "│ ```", "done"]
         );
         assert_eq!(plain("```inline``` text", 20), ["inline text"]);
     }
 
     #[test]
     fn strings_and_hash_comments() {
-        let text = "```sh\n# note\necho 'hi' #1 \"é\"\n```";
-        assert!(
-            style_of(text, "# note")
-                .add_modifier
-                .contains(Modifier::ITALIC)
-        );
-        assert_ne!(style_of(text, "'hi'").fg, style_of(text, "echo").fg);
-        assert_eq!(plain(text, 40)[2], "▎ echo 'hi' #1 \"é\"");
+        let text = "```sh\n# note\necho 'hi' #1 \"http://é\"\n```";
+        assert_eq!(style_of(text, "# note").fg, Some(MUTED));
+        assert_eq!(style_of(text, "\"http://é\"").fg, Some(FG));
+        assert_eq!(plain(text, 40)[2], "│ echo 'hi' #1 \"http://é\"");
     }
 
     #[test]
-    fn diffs_are_coloured() {
-        let text = "```diff\n--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n same\n```";
-        assert_eq!(style_of(text, "+new").fg, Some(theme().ok.into()));
-        assert_eq!(style_of(text, "-old").fg, Some(theme().err.into()));
-        assert_eq!(style_of(text, " same").fg, Some(theme().muted.into()));
-        assert_eq!(style_of(text, "+++ b").fg, Some(theme().fg.into()));
-        assert_eq!(
-            style_of(text, "@@ -1 +1 @@").fg,
-            Some(theme().sweep[2].into())
-        );
+    fn diffs_make_additions_stand_out() {
+        let text = "```diff\n@@ -1 +1 @@\n-old\n+new\n same\n```";
+        for (part, color) in [
+            ("@@ -1 +1 @@", LILAC),
+            ("-old", MUTED),
+            ("+new", FG),
+            (" same", MUTED),
+        ] {
+            assert_eq!(style_of(text, part).fg, Some(color), "{part}");
+        }
     }
 
     #[test]
     fn every_width_fits() {
         let text = "# Title here\n\nsome *words* to fold\n- item one\n```rs\nlet long_name = 1;\n```\n> q\n---";
         for width in 2..40 {
-            let lines = render(text, width, &theme());
+            let lines = render(text, width);
             assert!(lines.iter().all(|line| line.width() <= width), "{width}");
         }
-        assert!(!render(text, 0, &theme()).is_empty());
+        assert!(!render(text, 0).is_empty());
     }
 }

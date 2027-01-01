@@ -26,7 +26,6 @@ pub fn ms(n: u64) -> Duration {
 
 pub fn boot() -> Boot {
     Boot {
-        theme: "neon-jakarta".into(),
         mode: Mode::Ask,
         project: "warung".into(),
         crew: vec![

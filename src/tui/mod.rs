@@ -3,13 +3,12 @@
 //! [`state::App`] is a plain value: events and keys go in, [`UiAction`]s come out, and
 //! [`render::render`] draws it. [`drive`] is the loop between those and a terminal.
 
-mod board;
 mod command;
 mod composer;
+mod crew;
 mod markdown;
 mod modal;
 mod render;
-mod splash;
 mod state;
 mod terminal;
 #[cfg(test)]
@@ -38,14 +37,13 @@ use state::App;
 /// What the interface needs to draw its first frame.
 #[derive(Debug, Clone)]
 pub struct Boot {
-    pub theme: String,
     pub mode: Mode,
     pub project: String,
     /// `(role, spec)`, orchestrator first.
     pub crew: Vec<(String, String)>,
     /// Skill names, for `/` completion.
     pub skills: Vec<String>,
-    /// Warnings to show on the splash screen.
+    /// Warnings to show on the first screen.
     pub notices: Vec<String>,
 }
 
@@ -103,7 +101,7 @@ where
         let interval = app.frame_interval(now);
         let due = match (interval, drawn) {
             (Some(every), Some(last)) => now.saturating_duration_since(last) >= every,
-            // One last frame after an animation ends, to settle it.
+            // One last frame after the work ends, to settle it.
             (None, _) => moving,
             (Some(_), None) => true,
         };
@@ -298,7 +296,7 @@ mod tests {
         let (actions, _actions_rx) = channel();
         let idle = std::rc::Rc::new(std::cell::Cell::new(0));
         let mut steps = vec![None; 40];
-        // Skips the splash, then leaves the app alone.
+        // One key, then nothing.
         steps.push(Some(Event::Key(KeyEvent::new(
             KeyCode::Left,
             KeyModifiers::NONE,

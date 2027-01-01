@@ -27,11 +27,9 @@ use super::{
     command::{self, Choice, Command},
     composer::Composer,
     text::{one_line, reveal},
-    theme::{Depth, Theme},
+    theme::Depth,
 };
 
-/// How long the opening animation runs.
-pub const SPLASH: Duration = Duration::from_millis(1500);
 /// Keys are ignored until a permission prompt has been on screen, untouched, for this long.
 pub const GUARD: Duration = Duration::from_millis(300);
 /// How long the first Ctrl+C stays armed.
@@ -52,9 +50,8 @@ pub const fn readable(area: Rect) -> bool {
 /// sequence can arrive split over two deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
+    /// What the user asked, or the job a worker was handed.
     User(String),
-    /// The job a worker was handed.
-    Task(String),
     Text(String),
     Thought(String),
     Tool {
@@ -70,14 +67,12 @@ pub enum Item {
     /// A worker was sent off.
     Sent {
         role: String,
-        provider: ProviderId,
-        model: Option<String>,
+        seat: String,
         title: String,
     },
     /// A worker came back.
     Back {
         role: String,
-        provider: ProviderId,
         status: LaneStatus,
         took: Duration,
         summary: String,
@@ -89,7 +84,6 @@ pub enum Item {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheKey {
     pub width: usize,
-    pub theme: &'static str,
     pub thoughts: bool,
 }
 
@@ -132,7 +126,6 @@ pub struct Lane {
     pub role: String,
     pub provider: ProviderId,
     pub model: Option<String>,
-    pub title: String,
     pub status: Status,
     pub since: Instant,
     pub took: Option<Duration>,
@@ -154,7 +147,6 @@ impl Lane {
             role,
             provider,
             model: None,
-            title: String::new(),
             status: Status::Idle,
             since: now,
             took: None,
@@ -170,6 +162,15 @@ impl Lane {
         {
             self.provider = provider;
             self.model = model;
+        }
+    }
+
+    /// Who sits here, as `provider:model`.
+    #[must_use]
+    pub fn seat(&self) -> String {
+        match &self.model {
+            Some(model) => format!("{}:{model}", self.provider),
+            None => self.provider.to_string(),
         }
     }
 
@@ -275,7 +276,6 @@ pub fn parse_spec(spec: &str) -> Option<(ProviderId, Option<String>)> {
 pub struct Ask {
     pub lane: LaneId,
     pub role: String,
-    pub provider: Option<ProviderId>,
     pub title: String,
     pub detail: String,
     pub kind: ToolKind,
@@ -311,7 +311,6 @@ pub struct View {
 /// The whole interface.
 #[derive(Debug)]
 pub struct App {
-    pub theme: Theme,
     pub depth: Depth,
     pub mode: Mode,
     pub project: String,
@@ -333,7 +332,6 @@ pub struct App {
     pub view: Cell<View>,
     quit_armed: Option<Instant>,
     started: Instant,
-    splash_skipped: bool,
     boot_notices: usize,
     /// Usage of workers that left the board.
     retired: Usage,
@@ -347,7 +345,6 @@ impl App {
             mandor.push(Item::Notice(notice.clone()));
         }
         Self {
-            theme: Theme::named(&boot.theme),
             depth,
             mode: boot.mode,
             project: one_line(&boot.project),
@@ -367,23 +364,15 @@ impl App {
             view: Cell::default(),
             quit_armed: None,
             started: now,
-            splash_skipped: false,
             boot_notices: boot.notices.len(),
             retired: Usage::default(),
         }
     }
 
-    /// Time since start, the clock every animation runs on.
+    /// Time since start, which turns the spinner.
     #[must_use]
     pub fn clock(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.started)
-    }
-
-    /// Progress of the opening animation, `None` once it is over.
-    #[must_use]
-    pub fn splash(&self, now: Instant) -> Option<f32> {
-        let at = self.clock(now);
-        (!self.splash_skipped && at < SPLASH).then(|| at.as_secs_f32() / SPLASH.as_secs_f32())
     }
 
     /// Nothing has happened yet, so the welcome screen is still up.
@@ -396,9 +385,7 @@ impl App {
     #[must_use]
     pub fn frame_interval(&self, now: Instant) -> Option<Duration> {
         let ms = Duration::from_millis;
-        if self.splash(now).is_some() {
-            Some(ms(33))
-        } else if let Some(ask) = self.asks.front() {
+        if let Some(ask) = self.asks.front() {
             Some(ms(if ask.ready(now) { 250 } else { 50 }))
         } else if self.turn.is_some() || self.lanes.iter().any(|l| l.status == Status::Working) {
             Some(ms(90))
@@ -436,15 +423,6 @@ impl App {
             _ => (0, lane.id),
         });
         std::iter::once(self.mandor()).chain(rest).collect()
-    }
-
-    /// Crew members without a lane on the board.
-    #[must_use]
-    pub fn bench(&self) -> Vec<&(String, String)> {
-        self.crew
-            .iter()
-            .filter(|(role, _)| role != LEAD && !self.lanes.iter().any(|lane| lane.role == *role))
-            .collect()
     }
 
     /// Tokens and cost over every lane of this session.
@@ -590,14 +568,6 @@ impl App {
         now: Instant,
     ) {
         let (role, title, model) = (one_line(role), one_line(title), model.map(one_line));
-        if id != MANDOR {
-            self.mandor_mut().push(Item::Sent {
-                role: role.clone(),
-                provider,
-                model: model.clone(),
-                title: title.clone(),
-            });
-        }
         let at = match self.lanes.iter().position(|lane| lane.id == id) {
             Some(at) => at,
             None => {
@@ -608,10 +578,11 @@ impl App {
         let lane = &mut self.lanes[at];
         lane.provider = provider;
         lane.model = model.or(lane.model.take());
-        lane.title.clone_from(&title);
         lane.start(now);
         if id != MANDOR {
-            lane.push(Item::Task(title));
+            lane.push(Item::User(title.clone()));
+            let (role, seat) = (lane.role.clone(), lane.seat());
+            self.mandor_mut().push(Item::Sent { role, seat, title });
         }
     }
 
@@ -626,7 +597,6 @@ impl App {
         }
         let item = Item::Back {
             role: lane.role.clone(),
-            provider: lane.provider,
             status,
             took: lane.elapsed(now),
             summary,
@@ -654,7 +624,6 @@ impl App {
         self.asks.push_back(Ask {
             lane,
             role: from.map_or_else(|| format!("lane {lane}"), |lane| lane.role.clone()),
-            provider: from.map(|lane| lane.provider),
             title: reveal(&request.title),
             detail: reveal(&request.detail),
             kind: request.kind,
@@ -691,7 +660,6 @@ impl App {
 
     /// Applies one key press.
     pub fn on_key(&mut self, key: KeyEvent, now: Instant) -> Vec<UiAction> {
-        self.splash_skipped = true;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if ctrl && key.code == KeyCode::Char('c') {
@@ -903,7 +871,6 @@ impl App {
         self.follow();
         match action {
             Command::Help => self.mandor_mut().push(Item::Notice(command::help())),
-            Command::Theme(name) => self.theme = Theme::named(&name),
             Command::Act(UiAction::Prompt(text)) if self.turn.is_some() => {
                 self.queue.push_back(text);
             }
@@ -1215,8 +1182,6 @@ mod tests {
         assert!(
             matches!(&app.mandor().entries.last().unwrap().item, Item::Notice(t) if t.contains("/undo"))
         );
-        send(&mut app, "/theme kopi", now);
-        assert_eq!(app.theme.name, "kopi");
         assert_eq!(send(&mut app, "/mcp", now), [UiAction::Show("mcp".into())]);
         assert!(send(&mut app, "/wat", now).is_empty());
         assert!(app.flash.as_deref().unwrap().contains("/wat"));
@@ -1271,7 +1236,6 @@ mod tests {
         assert!(matches!(items[1], Item::Sent { role, .. } if role == "tukang"));
         assert!(matches!(items[2], Item::Back { took, .. } if *took == secs(2)));
         assert_eq!(items.len(), 3);
-        assert_eq!(app.bench().len(), 1);
         // The same worker gets a second job.
         open(&mut app, 1, "tukang", now + secs(9));
         assert_eq!(app.lanes.len(), 2);
@@ -1545,7 +1509,6 @@ mod tests {
         app.on_event(EngineEvent::CrewChanged { crew }, now);
         assert_eq!(app.mandor().provider, ProviderId::Kiro);
         assert_eq!(app.mandor().model.as_deref(), Some("auto"));
-        assert_eq!(app.bench().len(), 1);
         app.on_event(EngineEvent::CrewChanged { crew: vec![] }, now);
         assert_eq!(app.mandor().provider, ProviderId::Kiro);
     }
@@ -1553,10 +1516,8 @@ mod tests {
     #[test]
     fn motion_stops_when_nothing_happens() {
         let (mut app, now) = app();
-        assert!(app.frame_interval(now).is_some());
-        let later = now + SPLASH;
-        assert_eq!(app.splash(later), None);
-        assert_eq!(app.frame_interval(later), None);
+        assert_eq!(app.frame_interval(now), None);
+        let later = now + secs(1);
         send(&mut app, "go", later);
         assert!(app.frame_interval(later).is_some());
         let _answer = request(&mut app, 0, later);
@@ -1569,14 +1530,5 @@ mod tests {
         assert!(app.frame_interval(later).is_some());
         app.presented(SCREEN, later + secs(3));
         assert_eq!(app.frame_interval(later + secs(3)), None);
-    }
-
-    #[test]
-    fn any_key_skips_the_splash() {
-        let (mut app, now) = app();
-        assert!(app.splash(now).is_some());
-        press(&mut app, KeyCode::Char('g'), now);
-        assert!(app.splash(now).is_none());
-        assert_eq!(app.composer.text(), "g");
     }
 }

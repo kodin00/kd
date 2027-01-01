@@ -1,6 +1,7 @@
-//! The conversation pane: folds a lane's blocks into lines and draws the visible ones.
+//! The conversation pane: folds a lane's blocks into lines and draws the visible ones. Every block
+//! has a mark in the first column and its text two cells in.
 
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
 use ratatui::{
     buffer::Buffer,
@@ -9,24 +10,27 @@ use ratatui::{
     text::{Line, Span},
 };
 
-use crate::config::ProviderId;
-
 use super::{
-    board::{spinner, tool_glyph, verdict},
+    crew::verdict,
     markdown,
     state::{App, CacheKey, Entry, Item, Lane, Scroll},
     text::{Fold, clean, clock, one_line, put, truncate, width, wrap},
-    theme::{Theme, glyph, ink},
+    theme::{ERR, FG, LILAC, MUTED, OK, bold, ink, selected},
 };
 
 /// Prose wider than this is hard to read.
 const MAX_WIDTH: usize = 110;
 /// Lines of a worker's report shown in the mandor's transcript.
 const MAX_REPORT: usize = 12;
+/// The column of marks.
+const INDENT: &str = "  ";
 
 /// Draws a lane's transcript, keeping the tail in view unless scrolled up.
-pub fn draw(app: &App, lane: &Lane, area: Rect, buf: &mut Buffer, now: Instant) {
-    let wide = usize::from(area.width.saturating_sub(1)).min(MAX_WIDTH);
+pub fn draw(app: &App, lane: &Lane, area: Rect, buf: &mut Buffer) {
+    let key = CacheKey {
+        width: usize::from(area.width).min(MAX_WIDTH),
+        thoughts: app.show_thoughts,
+    };
     let mut blocks: Vec<Rc<Vec<Line<'static>>>> = Vec::with_capacity(lane.entries.len() * 2);
     let blank = Rc::new(vec![Line::default()]);
     let mut before: Option<&Item> = None;
@@ -34,10 +38,7 @@ pub fn draw(app: &App, lane: &Lane, area: Rect, buf: &mut Buffer, now: Instant) 
         if gap(before, &entry.item) {
             blocks.push(Rc::clone(&blank));
         }
-        if speaks(&entry.item) && before.is_none_or(|item| !speaks(item)) {
-            blocks.push(Rc::new(vec![speaker(lane, &app.theme)]));
-        }
-        blocks.push(folded(app, entry, wide, now));
+        blocks.push(folded(entry, key));
         before = Some(&entry.item);
     }
 
@@ -54,256 +55,161 @@ pub fn draw(app: &App, lane: &Lane, area: Rect, buf: &mut Buffer, now: Instant) 
 
     let visible = blocks.iter().flat_map(|block| block.iter());
     for (y, line) in (area.y..).zip(visible.skip(top).take(height)) {
-        buf.set_style(Rect::new(area.x, y, area.width, 1), line.style);
         put(buf, area, area.x, y, line);
     }
     let below = max_top - top;
     if below > 0 {
         let text = format!(" ↓ {below} more, End to follow ");
-        let style = ink(app.theme.fg).bg(app.theme.raised.into());
-        let x = area.right().saturating_sub(width(&text) as u16 + 1);
+        let x = area.right().saturating_sub(width(&text) as u16);
         put(
             buf,
             area,
             x.max(area.x),
             area.bottom().saturating_sub(1),
-            &Line::styled(text, style),
+            &Line::styled(text, selected()),
         );
     }
 }
 
-/// Agent output, which gets the speaker's name above it.
-const fn speaks(item: &Item) -> bool {
-    !matches!(
-        item,
-        Item::User(_) | Item::Task(_) | Item::Notice(_) | Item::Error(_) | Item::TurnEnd(_)
-    )
-}
-
+/// Tool calls and the workers sent off together stay in one block.
 const fn gap(before: Option<&Item>, item: &Item) -> bool {
     !matches!(
         (before, item),
-        (None, _) | (Some(Item::Tool { .. }), Item::Tool { .. })
+        (None, _)
+            | (Some(Item::Tool { .. }), Item::Tool { .. })
+            | (Some(Item::Sent { .. }), Item::Sent { .. })
     )
 }
 
-fn speaker(lane: &Lane, theme: &Theme) -> Line<'static> {
-    let color = theme.provider(lane.provider);
-    Line::from(vec![
-        Span::styled(format!("{} ", glyph(lane.provider)), ink(color)),
-        Span::styled(lane.role.clone(), ink(color).add_modifier(Modifier::BOLD)),
-        Span::styled(
-            format!("  {}", seat(lane.provider, lane.model.as_deref())),
-            ink(theme.faint),
-        ),
-    ])
-}
-
-fn seat(provider: ProviderId, model: Option<&str>) -> String {
-    match model {
-        Some(model) => format!("{} · {model}", provider.label()),
-        None => provider.label().to_string(),
-    }
-}
-
-/// A block's lines, folded again only when its content, the width or the theme changed.
-fn folded(app: &App, entry: &Entry, width: usize, now: Instant) -> Rc<Vec<Line<'static>>> {
-    let theme = &app.theme;
-    if let Item::Tool { ok: None, .. } = entry.item {
-        let mark = Span::styled(spinner(app, now), ink(theme.sweep[1]));
-        return Rc::new(vec![tool(&entry.item, mark, width, theme)]);
-    }
-    let key = CacheKey {
-        width,
-        theme: theme.name,
-        thoughts: app.show_thoughts,
-    };
+/// A block's lines, folded again only when its content, the width or the view changed.
+fn folded(entry: &Entry, key: CacheKey) -> Rc<Vec<Line<'static>>> {
     let mut cache = entry.cache.borrow_mut();
     match &*cache {
         Some((at, lines)) if *at == key => Rc::clone(lines),
         _ => {
-            let lines = Rc::new(fold(&entry.item, key, theme));
+            let lines = Rc::new(fold(&entry.item, key));
             *cache = Some((key, Rc::clone(&lines)));
             lines
         }
     }
 }
 
-fn fold(item: &Item, key: CacheKey, theme: &Theme) -> Vec<Line<'static>> {
+fn fold(item: &Item, key: CacheKey) -> Vec<Line<'static>> {
     let width = key.width;
-    let bold = |color| ink(color).add_modifier(Modifier::BOLD);
+    let blank = || Span::raw(INDENT);
     match item {
-        Item::User(text) => prompt(text, width, theme),
-        Item::Task(title) => {
-            let head = [
-                Span::styled("▌ ", ink(theme.sweep[1])),
-                Span::styled("job  ", bold(theme.sweep[1])),
-            ];
-            let rest = [Span::styled("▌ ", ink(theme.sweep[1])), Span::raw("     ")];
-            raised(
-                wrap(
-                    &[Span::styled(title.clone(), ink(theme.fg))],
-                    width,
-                    &head,
-                    &rest,
-                    Fold::Words,
-                ),
-                theme,
-            )
-        }
-        Item::Text(text) => indent(
-            markdown::render(&clean(text), width.saturating_sub(2).max(1), theme),
-            Span::raw("  "),
-        ),
-        Item::Thought(text) => thought(text, key, theme),
-        Item::Tool { ok, .. } => {
-            let mark = if *ok == Some(true) {
-                Span::styled("✓", ink(theme.ok))
+        Item::User(text) => marked(Span::styled("❯ ", bold(LILAC)), text, bold(FG), width),
+        Item::Text(text) => prose(text, width),
+        Item::Thought(text) => {
+            let style = ink(MUTED).add_modifier(Modifier::ITALIC);
+            let text = if key.thoughts {
+                clean(text).trim().to_string()
             } else {
-                Span::styled("✗", bold(theme.err))
+                truncate(&one_line(text), width.saturating_sub(INDENT.len()))
             };
-            vec![tool(item, mark, width, theme)]
+            marked(blank(), &text, style, width)
+        }
+        Item::Tool {
+            name, detail, ok, ..
+        } => {
+            let mark = match ok {
+                None => Span::styled("● ", ink(LILAC)),
+                Some(true) => Span::styled("✓ ", ink(OK)),
+                Some(false) => Span::styled("✗ ", ink(ERR)),
+            };
+            let name = truncate(name, 24);
+            let room = width.saturating_sub(INDENT.len() + name.chars().count() + 2);
+            vec![Line::from(vec![
+                mark,
+                Span::styled(name, ink(FG)),
+                Span::styled(format!("  {}", truncate(detail, room)), ink(MUTED)),
+            ])]
         }
         Item::Image(path) => wrap(
             &[Span::styled(
                 path.clone(),
-                ink(theme.fg).add_modifier(Modifier::UNDERLINED),
+                ink(FG).add_modifier(Modifier::UNDERLINED),
             )],
             width,
-            &[Span::styled("  ▣ image  ", bold(theme.sweep[1]))],
-            &[Span::raw("           ")],
+            &[Span::styled("  Image  ", ink(MUTED))],
+            &[Span::raw("         ")],
             Fold::Anywhere,
         ),
-        Item::Notice(text) => notice(text, width, theme),
-        Item::Error(text) => {
-            let text = clean(text);
-            let spans = |line: &str| [Span::styled(line.to_string(), ink(theme.err))];
-            let bar = [Span::styled("  ✗ ", bold(theme.err))];
-            let rest = [Span::raw("    ")];
-            text.lines()
-                .enumerate()
-                .flat_map(|(n, line)| {
-                    let first = if n == 0 { &bar } else { &rest };
-                    wrap(&spans(line), width, first, &rest, Fold::Words)
-                })
-                .collect()
-        }
-        Item::Sent {
-            role,
-            provider,
-            model,
-            title,
-        } => {
-            let color = theme.provider(*provider);
-            let head = Line::from(vec![
-                Span::styled("  ◢◤ ", ink(color)),
-                Span::styled("sent ", ink(theme.muted)),
-                Span::styled(format!("{} {role}", glyph(*provider)), bold(color)),
-                Span::styled(
-                    format!("  {}", seat(*provider, model.as_deref())),
-                    ink(theme.faint),
-                ),
-            ]);
-            let bar = [Span::styled("  │ ", ink(color.mix(theme.bg, 0.4)))];
-            let text = [Span::styled(title.clone(), ink(theme.fg))];
-            let mut lines = vec![head];
-            lines.extend(wrap(&text, width, &bar, &bar, Fold::Words));
-            lines
-        }
+        Item::Notice(text) => notice(text, width),
+        Item::Error(text) => marked(Span::styled("✗ ", bold(ERR)), &clean(text), ink(ERR), width),
+        Item::Sent { role, seat, title } => wrap(
+            &[
+                Span::styled(format!("{role}  "), bold(FG)),
+                Span::styled(title.clone(), ink(FG)),
+                Span::styled(format!("  {seat}"), ink(MUTED)),
+            ],
+            width,
+            &[Span::styled("→ ", ink(LILAC))],
+            &[blank()],
+            Fold::Words,
+        ),
         Item::Back {
             role,
-            provider,
             status,
             took,
             summary,
         } => {
-            let color = theme.provider(*provider);
-            let head = Line::from(vec![
-                Span::raw("  "),
-                verdict(*status, theme),
-                Span::styled(format!(" {} {role}", glyph(*provider)), bold(color)),
-                Span::styled(
-                    format!("  reported back after {}", clock(*took)),
-                    ink(theme.muted),
-                ),
-            ]);
-            let bar = Span::styled("  │ ", ink(color.mix(theme.bg, 0.4)));
-            let mut report =
-                markdown::render(&clean(summary), width.saturating_sub(4).max(1), theme);
+            let mut lines = vec![Line::from(vec![
+                verdict(*status),
+                Span::styled(format!(" {role}"), bold(FG)),
+                Span::styled(format!("  {}", clock(*took)), ink(MUTED)),
+            ])];
+            let mut report = prose(summary, width);
             if report.len() > MAX_REPORT {
                 let more = report.len() - MAX_REPORT;
                 report.truncate(MAX_REPORT);
                 report.push(Line::styled(
-                    format!("… {more} more lines, Tab to see the whole lane"),
-                    ink(theme.faint),
+                    format!("  … {more} more lines, Tab to see them all"),
+                    ink(MUTED),
                 ));
             }
-            let mut lines = vec![head];
-            lines.extend(indent(report, bar));
+            lines.extend(report);
             lines
         }
-        Item::TurnEnd(took) => vec![Line::from(vec![
-            Span::styled("  ◢◤ ", ink(theme.sweep[0].mix(theme.bg, 0.3))),
-            Span::styled(format!("beres in {}", clock(*took)), ink(theme.faint)),
-        ])],
+        Item::TurnEnd(took) => vec![Line::styled(
+            format!("  Done in {}", clock(*took)),
+            ink(MUTED),
+        )],
     }
 }
 
-fn prompt(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    let bar = [Span::styled("▌ ", ink(theme.sweep[0]))];
-    let lines = text
-        .lines()
-        .flat_map(|line| {
-            let style = ink(theme.fg).add_modifier(Modifier::BOLD);
-            let text = [Span::styled(line.to_string(), style)];
-            wrap(&text, width, &bar, &bar, Fold::Words)
-        })
-        .collect();
-    raised(lines, theme)
-}
-
-fn raised(lines: Vec<Line<'static>>, theme: &Theme) -> Vec<Line<'static>> {
-    let style = Style::new().bg(theme.raised.into());
-    lines.into_iter().map(|line| line.style(style)).collect()
-}
-
-fn indent(lines: Vec<Line<'static>>, by: Span<'static>) -> Vec<Line<'static>> {
+/// Agent markdown.
+fn prose(text: &str, width: usize) -> Vec<Line<'static>> {
+    let mut lines = markdown::render(&clean(text), width.saturating_sub(INDENT.len()).max(1));
+    for line in &mut lines {
+        line.spans.insert(0, Span::raw(INDENT));
+    }
     lines
-        .into_iter()
-        .map(|mut line| {
-            line.spans.insert(0, by.clone());
-            line
-        })
-        .collect()
 }
 
-fn thought(text: &str, key: CacheKey, theme: &Theme) -> Vec<Line<'static>> {
-    let style = ink(theme.faint).add_modifier(Modifier::ITALIC);
-    if !key.thoughts {
-        let first = one_line(text);
-        let room = key.width.saturating_sub(4);
-        return vec![Line::styled(
-            format!("  ∴ {}", truncate(&first, room)),
-            style,
-        )];
-    }
-    let bar = [Span::styled("  ∴ ", style)];
-    clean(text)
-        .trim()
-        .lines()
-        .flat_map(|line| {
-            let text = [Span::styled(line.to_string(), style)];
-            wrap(&text, key.width, &bar, &bar, Fold::Words)
+/// Plain text with a mark in front of its first line.
+fn marked(mark: Span<'static>, text: &str, style: Style, width: usize) -> Vec<Line<'static>> {
+    let rest = Span::raw(INDENT);
+    text.lines()
+        .enumerate()
+        .flat_map(|(n, line)| {
+            let first = if n == 0 { &mark } else { &rest };
+            wrap(
+                &[Span::styled(line.to_string(), style)],
+                width,
+                std::slice::from_ref(first),
+                std::slice::from_ref(&rest),
+                Fold::Words,
+            )
         })
         .collect()
 }
 
 /// Engine text: command output, warnings, diffs. Layout is kept as sent.
-fn notice(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+fn notice(text: &str, width: usize) -> Vec<Line<'static>> {
     let text = clean(text);
     let text = text.trim_end();
     let diff = text.contains("\n@@ ") || text.starts_with("@@ ");
-    let bar = [Span::styled("  ┆ ", ink(theme.line))];
     let all: Vec<&str> = text.lines().collect();
     all.iter()
         .enumerate()
@@ -311,44 +217,16 @@ fn notice(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
             let titled =
                 !line.starts_with(' ') && all.get(n + 1).is_some_and(|l| l.starts_with("  "));
             let span = if diff {
-                markdown::diff_line(line, theme)
+                markdown::diff_line(line)
             } else if titled {
-                Span::styled(
-                    (*line).to_string(),
-                    ink(theme.sweep[1]).add_modifier(Modifier::BOLD),
-                )
+                Span::styled((*line).to_string(), bold(FG))
             } else {
-                Span::styled((*line).to_string(), ink(theme.muted))
+                Span::styled((*line).to_string(), ink(MUTED))
             };
+            let bar = [Span::raw(INDENT)];
             wrap(&[span], width, &bar, &bar, Fold::Words)
         })
         .collect()
-}
-
-/// `  ✎ Edit  src/main.rs ········ ✓`
-fn tool(item: &Item, mark: Span<'static>, room: usize, theme: &Theme) -> Line<'static> {
-    let Item::Tool {
-        name, detail, ok, ..
-    } = item
-    else {
-        return Line::default();
-    };
-    let name = truncate(name, 24);
-    let used = 2 + 2 + width(&name) + 2;
-    let detail = truncate(detail, room.saturating_sub(used + 6));
-    let dots = room.saturating_sub(used + width(&detail) + 3);
-    let bright = if ok.is_none() { theme.fg } else { theme.muted };
-    Line::from(vec![
-        Span::styled(
-            format!("  {} ", tool_glyph(&name)),
-            ink(theme.sweep[2].mix(theme.bg, 0.25)),
-        ),
-        Span::styled(name, ink(bright).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("  {detail} "), ink(bright)),
-        Span::styled("·".repeat(dots), ink(theme.line)),
-        Span::raw(" "),
-        mark,
-    ])
 }
 
 #[cfg(test)]
@@ -357,6 +235,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        config::ProviderId,
         event::{AgentEvent, EngineEvent, LaneStatus},
         tui::testing::*,
     };
@@ -404,24 +283,19 @@ mod tests {
         let view = screen(&app, 90, 50, now);
         let mut from = 0;
         for part in [
-            "┆ boot warning",
-            "▌ fix it",
-            "▌ please",
-            "✺ mandor  Claude Code · opus",
-            "∴ first second",
-            "◎ Read  src/main.rs ···",
-            "· ✓",
-            "❯ Bash  false ···",
-            "· ✗",
-            "⌕ Grep  x ···",
-            "⣷",
-            "◢ Done",
-            "all good",
-            "▣ image  out/a.png",
-            "◢◤ sent ▲ tukang  Antigravity · m1",
-            "│ the job",
-            "✓ ▲ tukang  reported back after 0:03",
-            "│ the report",
+            "  boot warning",
+            "❯ fix it",
+            "  please",
+            "  first second",
+            "✓ Read  src/main.rs",
+            "✗ Bash  false",
+            "● Grep  x",
+            "  Done",
+            "  all good",
+            "  Image  out/a.png",
+            "→ tukang  the job  antigravity:m1",
+            "✓ tukang  0:03",
+            "  the report",
         ] {
             let at = view[from..].find(part);
             assert!(at.is_some(), "{part} is missing or early\n{view}");
@@ -434,12 +308,12 @@ mod tests {
         let (mut app, now) = app();
         send(&mut app, "go", now);
         app.on_event(EngineEvent::TurnFinished { error: None }, now + secs(64));
-        assert!(screen(&app, 80, 24, now).contains("beres in 1:04"));
+        assert!(screen(&app, 80, 24, now).contains("  Done in 1:04"));
         send(&mut app, "go", now);
         let error = Some("no credit\ntop up first".into());
         app.on_event(EngineEvent::TurnFinished { error }, now);
         let view = screen(&app, 80, 30, now);
-        assert!(view.contains("✗ no credit") && view.contains("    top up first"));
+        assert!(view.contains("✗ no credit") && view.contains("   top up first"));
     }
 
     #[test]
@@ -449,9 +323,9 @@ mod tests {
             text: "first\nsecond".into(),
         };
         agent(&mut app, 0, thought, now);
-        assert!(!screen(&app, 80, 24, now).contains("∴ second"));
+        assert!(!screen(&app, 80, 24, now).contains("   second"));
         ctrl(&mut app, 't', now);
-        assert!(screen(&app, 80, 24, now).contains("∴ second"));
+        assert!(screen(&app, 80, 24, now).contains("   second"));
     }
 
     #[test]
@@ -462,7 +336,12 @@ mod tests {
         assert!(!screen(&app, 80, 24, now).contains("  only here\n"));
         press(&mut app, KeyCode::Tab, now);
         let view = screen(&app, 80, 24, now);
-        for part in ["mandor ▸ ▲ tukang", "▌ job  the job", "only here"] {
+        for part in [
+            "tukang  antigravity:m1",
+            "❯ the job",
+            "only here",
+            "Esc goes back",
+        ] {
             assert!(view.contains(part), "{part}\n{view}");
         }
     }
@@ -528,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn notices_keep_their_layout_and_diffs_get_colour() {
+    fn notices_keep_their_layout_and_diffs_stand_out() {
         let (mut app, now) = app();
         for text in [
             "Crew\n  mandor  claude",
@@ -536,12 +415,12 @@ mod tests {
         ] {
             app.on_event(EngineEvent::Notice { text: text.into() }, now);
         }
-        assert!(screen(&app, 80, 24, now).contains("┆   mandor  claude"));
-        let green = frame(&app, 80, 24, now)
+        assert!(screen(&app, 80, 24, now).contains("     mandor  claude"));
+        let bright = frame(&app, 80, 24, now)
             .content
             .iter()
-            .any(|cell| cell.symbol() == "y" && cell.fg == app.theme.ok.into());
-        assert!(green);
+            .any(|cell| cell.symbol() == "y" && cell.fg == FG);
+        assert!(bright);
     }
 
     #[test]
@@ -565,12 +444,16 @@ mod tests {
     fn blocks_are_folded_once() {
         let (mut app, now) = app();
         agent(&mut app, 0, text("hello"), now);
-        let entry = |app: &App| folded(app, app.mandor().entries.last().unwrap(), 40, now);
-        assert!(Rc::ptr_eq(&entry(&app), &entry(&app)));
-        let old = entry(&app);
+        let mut key = CacheKey {
+            width: 40,
+            thoughts: false,
+        };
+        let entry = |app: &App, key| folded(app.mandor().entries.last().unwrap(), key);
+        assert!(Rc::ptr_eq(&entry(&app, key), &entry(&app, key)));
+        let old = entry(&app, key);
         agent(&mut app, 0, text(" there"), now);
-        assert_eq!(entry(&app)[0].to_string(), "  hello there");
-        app.theme = Theme::named("kopi");
-        assert!(!Rc::ptr_eq(&entry(&app), &old));
+        assert_eq!(entry(&app, key)[0].to_string(), "  hello there");
+        key.width = 30;
+        assert!(!Rc::ptr_eq(&entry(&app, key), &old));
     }
 }
