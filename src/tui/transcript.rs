@@ -365,7 +365,7 @@ mod tests {
         app.on_event(
             EngineEvent::LaneOpened {
                 lane: 1,
-                role: evil.into(),
+                name: evil.into(),
                 provider: ProviderId::Kiro,
                 model: Some(evil.into()),
                 title: evil.into(),

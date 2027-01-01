@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::{LaneHost, Shared, lock, prompts};
 use crate::{
     config::{Isolation, LEAD, Mode, Role, canonical_role},
-    event::{AgentEvent, Decision, EngineEvent, LaneStatus, MANDOR, PermissionRequest, ToolKind},
+    event::{AgentEvent, Decision, EngineEvent, LaneStatus, MAIN, PermissionRequest, ToolKind},
     git::Patch,
     mcp::server::{Tool, Tools},
     process::Cancel,
@@ -269,7 +269,7 @@ fn delegate(shared: &Arc<Shared>, role: &str, title: &str, brief: &str) -> Resul
     });
     shared.emit(EngineEvent::LaneOpened {
         lane,
-        role: name.clone(),
+        name: name.clone(),
         provider: member.provider,
         model: member.model.clone(),
         title,
@@ -527,7 +527,7 @@ fn apply(shared: &Arc<Shared>, id: &str) -> Result<String> {
             let cancel = lock(&shared.cancel).clone();
             LaneHost {
                 shared: Arc::clone(shared),
-                lane: MANDOR,
+                lane: MAIN,
                 cancel,
             }
             .ask(PermissionRequest {

@@ -17,7 +17,7 @@ use ratatui::{
 use crate::{
     config::{LEAD, Mode, ProviderId},
     event::{
-        AgentEvent, Decision, EngineEvent, LaneId, LaneStatus, MANDOR, PermissionRequest, ToolKind,
+        AgentEvent, Decision, EngineEvent, LaneId, LaneStatus, MAIN, PermissionRequest, ToolKind,
         UiAction, Usage,
     },
 };
@@ -136,7 +136,7 @@ pub struct Lane {
 
 impl Lane {
     fn mandor(crew: &[(String, String)], now: Instant) -> Self {
-        let mut lane = Self::new(MANDOR, LEAD.into(), ProviderId::Claude, now);
+        let mut lane = Self::new(MAIN, LEAD.into(), ProviderId::Claude, now);
         lane.reseat(crew);
         lane
     }
@@ -203,7 +203,7 @@ impl Lane {
 
     fn agent(&mut self, event: AgentEvent) {
         match event {
-            AgentEvent::Session { .. } => {}
+            AgentEvent::Session { .. } | AgentEvent::Context { .. } | AgentEvent::Speed { .. } => {}
             AgentEvent::Model { name } => self.model = Some(one_line(&name)),
             AgentEvent::Usage { usage } => self.usage.add(usage),
             AgentEvent::Text { text } => match self.entries.last_mut() {
@@ -351,7 +351,7 @@ impl App {
             crew: boot.crew,
             skills: boot.skills.iter().map(|name| one_line(name)).collect(),
             lanes: vec![mandor],
-            focus: MANDOR,
+            focus: MAIN,
             composer: Composer::default(),
             picked: 0,
             popup_closed: false,
@@ -474,9 +474,10 @@ impl App {
                 }
             }
             EngineEvent::TurnFinished { error } => return self.finish(error, now),
+            EngineEvent::ModelChanged { .. } | EngineEvent::Models { .. } => {}
             EngineEvent::LaneOpened {
                 lane,
-                role,
+                name: role,
                 provider,
                 model,
                 title,
@@ -579,7 +580,7 @@ impl App {
         lane.provider = provider;
         lane.model = model.or(lane.model.take());
         lane.start(now);
-        if id != MANDOR {
+        if id != MAIN {
             lane.push(Item::User(title.clone()));
             let (role, seat) = (lane.role.clone(), lane.seat());
             self.mandor_mut().push(Item::Sent { role, seat, title });
@@ -592,7 +593,7 @@ impl App {
             return;
         };
         lane.stop(Status::Closed(status), now);
-        if id == MANDOR {
+        if id == MAIN {
             return;
         }
         let item = Item::Back {
@@ -607,7 +608,7 @@ impl App {
 
     /// Lets go of the oldest finished workers, except the one being looked at.
     fn retire(&mut self) {
-        let closed = |lane: &Lane| matches!(lane.status, Status::Closed(_)) && lane.id != MANDOR;
+        let closed = |lane: &Lane| matches!(lane.status, Status::Closed(_)) && lane.id != MAIN;
         let extra = self.lanes.iter().filter(|lane| closed(lane)).count();
         if extra > MAX_CLOSED
             && let Some(at) = self
@@ -775,8 +776,8 @@ impl App {
     fn escape(&mut self) -> Vec<UiAction> {
         if !self.popup().is_empty() {
             self.popup_closed = true;
-        } else if self.focus != MANDOR {
-            self.focus = MANDOR;
+        } else if self.focus != MAIN {
+            self.focus = MAIN;
         } else if self.turn.is_some_and(|turn| !turn.cancelling) {
             return self.cancel();
         }
@@ -867,7 +868,7 @@ impl App {
         self.composer.take();
         self.composer.remember(&text);
         self.edited();
-        self.focus = MANDOR;
+        self.focus = MAIN;
         self.follow();
         match action {
             Command::Help => self.mandor_mut().push(Item::Notice(command::help())),
@@ -1276,7 +1277,7 @@ mod tests {
     fn tab_walks_the_crew_and_esc_returns() {
         let (mut app, now) = app();
         press(&mut app, KeyCode::Tab, now);
-        assert_eq!(app.focus, MANDOR);
+        assert_eq!(app.focus, MAIN);
         for id in 1..=3 {
             open(&mut app, id, "tukang", now);
         }
@@ -1291,10 +1292,10 @@ mod tests {
         ctrl(&mut app, 'o', now);
         assert_eq!(app.focus, 3);
         assert!(press(&mut app, KeyCode::Esc, now).is_empty());
-        assert_eq!(app.focus, MANDOR);
+        assert_eq!(app.focus, MAIN);
         app.focus = 3;
         press(&mut app, KeyCode::Enter, now);
-        assert_eq!(app.focus, MANDOR);
+        assert_eq!(app.focus, MAIN);
     }
 
     #[test]

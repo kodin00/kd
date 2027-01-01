@@ -11,7 +11,7 @@ use ratatui::{
     widgets::{Block, BorderType, Clear, Widget},
 };
 
-use crate::{config::Mode, event::MANDOR};
+use crate::{config::Mode, event::MAIN};
 
 use super::{
     crew, modal,
@@ -177,7 +177,7 @@ fn info_line(app: &App, now: Instant) -> Option<Line<'static>> {
     let working = lane.status == Status::Working;
     let (text, hint) = if app.turn.is_some_and(|turn| turn.cancelling) {
         ("Stopping the crew".to_string(), "")
-    } else if lane.id != MANDOR {
+    } else if lane.id != MAIN {
         (format!("{}  {}", lane.role, lane.seat()), "Esc goes back")
     } else if app.turn.is_some() {
         ("Working".to_string(), "Esc to stop")

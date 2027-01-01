@@ -9,10 +9,10 @@ use serde::Serialize;
 
 use crate::config::{Mode, ProviderId};
 
-/// One agent's row on the crew board. The orchestrator always owns [`MANDOR`].
+/// One agent at work. The model the user talks to always has [`MAIN`].
 pub type LaneId = u32;
-/// The orchestrator's lane.
-pub const MANDOR: LaneId = 0;
+/// The lane of the model the user talks to.
+pub const MAIN: LaneId = 0;
 
 /// Token and cost counters. Values are per turn and add up.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
@@ -35,6 +35,20 @@ impl Usage {
             (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
         };
     }
+}
+
+/// A model the user can talk to or have work delegated to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelInfo {
+    pub provider: ProviderId,
+    /// What the provider's CLI takes, e.g. `claude-opus-5-6`.
+    pub id: String,
+    /// The full name for people, vendor included, e.g. `Claude Opus 5.6`.
+    pub name: String,
+    /// One line from the provider, or empty.
+    pub about: String,
+    /// Reasoning efforts it takes, weakest first.
+    pub efforts: Vec<String>,
 }
 
 /// What a tool call does, as far as permissions care.
@@ -76,7 +90,7 @@ pub enum AgentEvent {
     Session {
         native_id: String,
     },
-    /// The model the provider says it runs.
+    /// The model the provider says it runs, by its full name for people.
     Model {
         name: String,
     },
@@ -99,6 +113,16 @@ pub enum AgentEvent {
     },
     Usage {
         usage: Usage,
+    },
+    /// How full the model's context is after its latest step.
+    Context {
+        used: u64,
+        /// The size of the context window, when the provider says so.
+        window: Option<u64>,
+    },
+    /// How fast the latest step wrote. Time spent in tools does not count.
+    Speed {
+        tokens_per_second: f64,
     },
     /// An image the agent produced, already on disk.
     Image {
@@ -132,7 +156,8 @@ pub enum EngineEvent {
     },
     LaneOpened {
         lane: LaneId,
-        role: String,
+        /// The full name of the model.
+        name: String,
         provider: ProviderId,
         model: Option<String>,
         title: String,
@@ -153,6 +178,17 @@ pub enum EngineEvent {
         #[serde(skip)]
         reply: Sender<Decision>,
     },
+    /// The user talks to this model from the next prompt on.
+    ModelChanged {
+        model: ModelInfo,
+    },
+    /// What one provider offers, in answer to [`UiAction::ListModels`]. One event per provider.
+    Models {
+        provider: ProviderId,
+        models: Vec<ModelInfo>,
+        /// Why there are none, e.g. not installed or not signed in.
+        problem: Option<String>,
+    },
     ModeChanged {
         mode: Mode,
     },
@@ -172,6 +208,10 @@ pub enum UiAction {
     Prompt(String),
     /// Stop the running turn and every worker.
     Cancel,
+    /// Ask every provider for its models. Answered with [`EngineEvent::Models`].
+    ListModels,
+    /// Talk to this model from now on: `provider:model[/effort]`, or a name that fits one model.
+    SetModel(String),
     SetMode(Mode),
     /// `role=provider[:model][/effort]`
     SetCrew(String),

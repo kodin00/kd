@@ -11,7 +11,7 @@ use std::{
 use kd::{
     config::{Config, ProviderId},
     event::{
-        AgentEvent, Decision, EngineEvent, LaneId, LaneStatus, MANDOR, PermissionRequest, ToolKind,
+        AgentEvent, Decision, EngineEvent, LaneId, LaneStatus, MAIN, PermissionRequest, ToolKind,
         UiAction, Usage,
     },
     tui::{Boot, run},
@@ -149,14 +149,14 @@ impl Player {
     fn open(
         &self,
         lane: LaneId,
-        role: &str,
+        name: &str,
         provider: ProviderId,
         model: &str,
         title: &str,
     ) -> Step {
         self.send(EngineEvent::LaneOpened {
             lane,
-            role: role.into(),
+            name: name.into(),
             provider,
             model: Some(model.into()),
             title: title.into(),
@@ -197,7 +197,7 @@ impl Player {
     fn scene(&self) -> Step {
         self.send(EngineEvent::TurnStarted)?;
         self.agent(
-            MANDOR,
+            MAIN,
             AgentEvent::Thought {
                 text: "Login touches the form, the session check and the artwork. None of them \
                        overlap, so they can run side by side."
@@ -205,12 +205,12 @@ impl Player {
             },
         )?;
         self.wait(600)?;
-        self.start(MANDOR, "m1", "Read", "src/auth/session.rs")?;
-        self.end(MANDOR, "m1", true)?;
-        self.start(MANDOR, "m2", "Grep", "fn verify")?;
-        self.end(MANDOR, "m2", true)?;
-        self.say(MANDOR, PLAN)?;
-        self.usage(MANDOR, 18_240, 1_120, Some(0.14))?;
+        self.start(MAIN, "m1", "Read", "src/auth/session.rs")?;
+        self.end(MAIN, "m1", true)?;
+        self.start(MAIN, "m2", "Grep", "fn verify")?;
+        self.end(MAIN, "m2", true)?;
+        self.say(MAIN, PLAN)?;
+        self.usage(MAIN, 18_240, 1_120, Some(0.14))?;
 
         self.open(
             1,
@@ -256,7 +256,7 @@ impl Player {
             "Saved `.kd/assets/hero.png`, 1024x1024, no text in the picture.",
         )?;
         self.agent(
-            MANDOR,
+            MAIN,
             AgentEvent::Image {
                 path: ".kd/assets/hero.png".into(),
             },
@@ -273,8 +273,8 @@ impl Player {
             LaneStatus::Done,
             "Login form in `src/routes/login.rs`. **14 tests pass**.",
         )?;
-        self.say(MANDOR, WRAP_UP)?;
-        self.usage(MANDOR, 21_400, 640, Some(0.11))?;
+        self.say(MAIN, WRAP_UP)?;
+        self.usage(MAIN, 21_400, 640, Some(0.11))?;
         self.send(EngineEvent::TurnFinished { error: None })
     }
 

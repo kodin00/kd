@@ -75,7 +75,7 @@ pub fn open(app: &mut App, lane: LaneId, role: &str, now: Instant) {
     app.on_event(
         EngineEvent::LaneOpened {
             lane,
-            role: role.into(),
+            name: role.into(),
             provider: ProviderId::Antigravity,
             model: Some("m1".into()),
             title: "the job".into(),

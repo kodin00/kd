@@ -160,8 +160,7 @@ fn wait(client: &mut Client, arguments: Value) -> Value {
 #[test]
 fn a_prompt_runs_resumes_and_is_remembered() {
     let stage = Stage::new(&claude("", "beres"), "", Mode::Ask, true);
-    stage
-        .until(|event| matches!(event, EngineEvent::LaneOpened { lane: MANDOR, .. }).then_some(()));
+    stage.until(|event| matches!(event, EngineEvent::LaneOpened { lane: MAIN, .. }).then_some(()));
     for prompt in ["first", "second"] {
         stage.prompt(prompt);
         assert_eq!(stage.finished(), None);

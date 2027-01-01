@@ -5,7 +5,7 @@ use std::{collections::HashMap, io::Write, sync::mpsc::Receiver};
 use anyhow::Result;
 
 use crate::{
-    event::{AgentEvent, EngineEvent, LaneId, LaneStatus, MANDOR},
+    event::{AgentEvent, EngineEvent, LaneId, LaneStatus, MAIN},
     tui::text::{clean, one_line, truncate},
 };
 
@@ -56,11 +56,11 @@ impl<'a> Printer<'a> {
             EngineEvent::Lane { lane, agent } => self.agent(*lane, agent),
             EngineEvent::LaneOpened {
                 lane,
-                role,
+                name: role,
                 provider,
                 model,
                 title,
-            } if *lane != MANDOR => {
+            } if *lane != MAIN => {
                 self.lanes.insert(*lane, (one_line(role), one_line(title)));
                 let model = model
                     .as_ref()
@@ -72,7 +72,7 @@ impl<'a> Printer<'a> {
                 let (role, title) = self.names(*lane);
                 self.note(&format!("{} {role} {title} {seat}", self.style.crew("◆")))
             }
-            EngineEvent::LaneClosed { lane, status, .. } if *lane != MANDOR => {
+            EngineEvent::LaneClosed { lane, status, .. } if *lane != MAIN => {
                 let mark = match status {
                     LaneStatus::Done => self.style.good("✓"),
                     LaneStatus::Running => self.style.dim("…"),
@@ -96,7 +96,7 @@ impl<'a> Printer<'a> {
 
     fn agent(&mut self, lane: LaneId, event: &AgentEvent) -> Result<()> {
         match event {
-            AgentEvent::Text { text } if lane == MANDOR => {
+            AgentEvent::Text { text } if lane == MAIN => {
                 // Escape sequences cannot hide in the seam of two deltas: both lose their control
                 // characters.
                 let text = clean(text);
@@ -107,7 +107,7 @@ impl<'a> Printer<'a> {
                 Ok(())
             }
             AgentEvent::ToolStart { name, detail, .. } => {
-                let who = if lane == MANDOR {
+                let who = if lane == MAIN {
                     String::new()
                 } else {
                     format!("{} ", self.names(lane).0)
@@ -185,7 +185,7 @@ mod tests {
     fn opened(lane: LaneId) -> EngineEvent {
         EngineEvent::LaneOpened {
             lane,
-            role: "tukang".into(),
+            name: "tukang".into(),
             provider: ProviderId::Antigravity,
             model: Some("neon".into()),
             title: "build\x1b[2J it".into(),
@@ -206,11 +206,11 @@ mod tests {
             false,
             vec![
                 EngineEvent::TurnStarted,
-                opened(MANDOR),
-                lane(MANDOR, text("On it\x1b]0;")),
-                lane(MANDOR, text("evil\x07.")),
+                opened(MAIN),
+                lane(MAIN, text("On it\x1b]0;")),
+                lane(MAIN, text("evil\x07.")),
                 lane(
-                    MANDOR,
+                    MAIN,
                     AgentEvent::ToolStart {
                         id: "1".into(),
                         name: "Bash".into(),
@@ -249,11 +249,11 @@ mod tests {
                 closed(1, LaneStatus::Failed),
                 closed(1, LaneStatus::Cancelled),
                 closed(1, LaneStatus::Running),
-                closed(MANDOR, LaneStatus::Done),
+                closed(MAIN, LaneStatus::Done),
                 EngineEvent::Notice {
                     text: "note".into(),
                 },
-                lane(MANDOR, text("Done.")),
+                lane(MAIN, text("Done.")),
                 EngineEvent::TurnFinished { error: None },
             ],
         );
@@ -300,9 +300,9 @@ mod tests {
         let (failed, out, err) = play(
             true,
             vec![
-                lane(MANDOR, text("hi\n")),
+                lane(MAIN, text("hi\n")),
                 EngineEvent::Permission {
-                    lane: MANDOR,
+                    lane: MAIN,
                     request,
                     reply,
                 },

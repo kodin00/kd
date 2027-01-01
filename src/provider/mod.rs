@@ -8,6 +8,7 @@ pub mod acp;
 pub mod auth;
 pub mod claude;
 pub mod codex;
+pub mod models;
 pub mod policy;
 
 use std::{collections::BTreeMap, path::PathBuf};

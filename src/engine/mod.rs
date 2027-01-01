@@ -24,7 +24,7 @@ use anyhow::{Context, Result};
 use crate::{
     config::{Config, LEAD, Mode, ProviderId, Role},
     event::{
-        AgentEvent, Decision, EngineEvent, LaneId, MANDOR, PermissionRequest, ToolKind, UiAction,
+        AgentEvent, Decision, EngineEvent, LaneId, MAIN, PermissionRequest, ToolKind, UiAction,
         Usage,
     },
     git::Repo,
@@ -99,8 +99,8 @@ impl Shared {
     fn open_lead_lane(&self) {
         let role = lock(&self.config).lead();
         self.emit(EngineEvent::LaneOpened {
-            lane: MANDOR,
-            role: LEAD.into(),
+            lane: MAIN,
+            name: LEAD.into(),
             provider: role.provider,
             model: role.model,
             title: String::new(),
@@ -195,11 +195,11 @@ impl Host for LaneHost {
                 let mut total = Usage::from(session.usage);
                 total.add(*usage);
                 session.usage = total.into();
-                if self.lane == MANDOR {
+                if self.lane == MAIN {
                     session.native_cost += usage.cost_usd.unwrap_or(0.0);
                 }
             }
-            AgentEvent::Session { native_id } if self.lane == MANDOR => {
+            AgentEvent::Session { native_id } if self.lane == MAIN => {
                 let mut session = lock(&self.shared.session);
                 if session.native_id.as_ref() != Some(native_id) {
                     session.native_id = Some(native_id.clone());
@@ -309,7 +309,7 @@ impl Engine {
             .flat_map(|repo| repo.refs(&format!("refs/kd/{}/t", session.id)))
             .filter_map(|name| name.strip_suffix("-base")?.parse().ok())
             .max()
-            .unwrap_or(MANDOR);
+            .unwrap_or(MAIN);
         let shared = Arc::new(Shared {
             repo,
             skills: skills::discover(&setup.paths),
@@ -364,8 +364,8 @@ impl Engine {
     fn open_lead_lane(&self) {
         let role = lock(&self.shared.config).lead();
         self.shared.emit(EngineEvent::LaneOpened {
-            lane: MANDOR,
-            role: LEAD.into(),
+            lane: MAIN,
+            name: LEAD.into(),
             provider: role.provider,
             model: role.model,
             title: String::new(),
@@ -386,6 +386,10 @@ impl Engine {
                     if busy {
                         self.shared.notice("The running turn keeps its old mode. The new one applies from the next prompt.");
                     }
+                }
+                UiAction::ListModels => self.list_models(),
+                UiAction::SetModel(_) => {
+                    self.shared.notice("Models cannot be switched yet.");
                 }
                 UiAction::SetCrew(assignment) => self.set_crew(&assignment),
                 UiAction::Show(what) => self.shared.notice(self.show(&what)),
@@ -411,6 +415,35 @@ impl Engine {
         if let Some(turn) = turn {
             // Give agents the chance to stop cleanly before their processes are killed.
             let _ = turn.join();
+        }
+    }
+
+    /// Asks every provider at once. Each answers when it is ready.
+    fn list_models(&self) {
+        for provider in ProviderId::ALL {
+            let shared = Arc::clone(&self.shared);
+            thread::spawn(move || {
+                let config = lock(&shared.config).provider(provider);
+                let found = provider::locate(provider, &config, &shared.paths, &shared.path)
+                    .and_then(|program| {
+                        let spec = crate::process::Spec {
+                            program,
+                            args: Vec::new(),
+                            env: provider::environment(provider, &config),
+                            cwd: shared.paths.project.clone(),
+                        };
+                        provider::models::list(provider, &spec)
+                    });
+                let (models, problem) = match found {
+                    Ok(models) => (models, None),
+                    Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+                };
+                shared.emit(EngineEvent::Models {
+                    provider,
+                    models,
+                    problem,
+                });
+            });
         }
     }
 
@@ -558,7 +591,7 @@ fn turn(shared: &Arc<Shared>, lead: &mut Lead, prompt: &str, cancel: &Cancel) ->
     let role = lock(&shared.config).lead();
     let host = LaneHost {
         shared: Arc::clone(shared),
-        lane: MANDOR,
+        lane: MAIN,
         cancel: cancel.clone(),
     };
     let mut text = expand_skill(shared, prompt)?;
