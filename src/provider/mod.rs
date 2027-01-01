@@ -131,7 +131,7 @@ pub fn environment(id: ProviderId, config: &ProviderConfig) -> BTreeMap<String, 
 /// One line that says what a tool call is about.
 #[must_use]
 pub fn describe(input: &serde_json::Value) -> String {
-    const KEYS: [&str; 12] = [
+    const KEYS: [&str; 13] = [
         "command",
         "cmd",
         "CommandLine",
@@ -143,6 +143,7 @@ pub fn describe(input: &serde_json::Value) -> String {
         "query",
         "description",
         "task",
+        "task_id",
         "name",
     ];
     KEYS.iter()
@@ -151,6 +152,12 @@ pub fn describe(input: &serde_json::Value) -> String {
             || match input {
                 serde_json::Value::Null => String::new(),
                 serde_json::Value::Object(map) if map.is_empty() => String::new(),
+                serde_json::Value::Object(map) if map.contains_key("task_ids") => {
+                    let ids = map["task_ids"].as_array().into_iter().flatten();
+                    ids.filter_map(|id| id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
                 serde_json::Value::String(text) => text.clone(),
                 other => other.to_string(),
             },
@@ -288,6 +295,8 @@ mod tests {
             describe(&json!({"description": "d", "command": "ls"})),
             "ls"
         );
+        assert_eq!(describe(&json!({"task_id": "t1"})), "t1");
+        assert_eq!(describe(&json!({"task_ids": ["t1", "t2"]})), "t1, t2");
         assert_eq!(describe(&json!({"a": 1})), r#"{"a":1}"#);
         assert_eq!(describe(&json!("x")), "x");
         assert_eq!(describe(&json!({})) + &describe(&json!(null)), "");
