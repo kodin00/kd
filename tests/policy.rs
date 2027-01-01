@@ -1,0 +1,156 @@
+//! The supply chain rules, as tests. Every version is exact, every action is a commit, and
+//! nothing floats. When one of these fails, pin the version. Do not change the rule.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "helpers outside #[test] functions may panic too"
+)]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use toml::{Table, Value};
+
+fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn read(name: impl AsRef<Path>) -> String {
+    let path = root().join(name);
+    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+fn read_toml(name: impl AsRef<Path>) -> Table {
+    read(name).parse().unwrap()
+}
+
+/// Every file below `dir`, without build output, git's own files and kd's worktrees.
+fn files(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if path.is_dir() {
+            if !matches!(name, "target" | ".git" | ".kd" | "dist") {
+                found.extend(files(&path));
+            }
+        } else {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// `1.2.3`, with an optional `-pre` or `+build`.
+fn is_exact(version: &str) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    let numbers: Vec<_> = core.split('.').collect();
+    numbers.len() == 3
+        && numbers
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+}
+
+/// Dependencies in a manifest that are not pinned with `=x.y.z`.
+fn loose_dependencies(manifest: &Table) -> Vec<String> {
+    let mut loose = Vec::new();
+    for (key, value) in manifest {
+        let Value::Table(table) = value else { continue };
+        if !key.ends_with("dependencies") {
+            // `[target.'cfg(..)'.dependencies]` and `[workspace.dependencies]` sit deeper.
+            loose.extend(loose_dependencies(table));
+            continue;
+        }
+        for (name, spec) in table {
+            let inherited = spec.get("workspace").and_then(Value::as_bool) == Some(true);
+            let version = spec
+                .as_str()
+                .or_else(|| spec.get("version").and_then(Value::as_str));
+            let exact = version
+                .and_then(|v| v.strip_prefix('='))
+                .is_some_and(is_exact);
+            if !inherited && (!exact || spec.get("git").is_some()) {
+                loose.push(format!("{name} = {spec}"));
+            }
+        }
+    }
+    loose
+}
+
+#[test]
+fn cargo_dependencies_are_exact() {
+    let manifests: Vec<_> = files(root())
+        .into_iter()
+        .filter(|path| path.file_name().unwrap() == "Cargo.toml")
+        .collect();
+    assert!(!manifests.is_empty());
+    for path in manifests {
+        assert_eq!(
+            loose_dependencies(&read_toml(&path)),
+            Vec::<String>::new(),
+            "pin these with `=x.y.z` in {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn loose_dependencies_are_found() {
+    let manifest: Table = r#"
+        [dependencies]
+        exact = "=1.2.3"
+        table = { version = "=1.2.3-rc.1+build.5" }
+        inherited = { workspace = true }
+        caret = "1.2.3"
+        partial = "=1.2"
+        any = "*"
+        tilde = { version = "~1.2.3" }
+        from-git = { git = "https://example.invalid", version = "=1.2.3" }
+        by-path = { path = "../x" }
+        two = "=1.2.3, <2"
+        [dev-dependencies]
+        dev = "1"
+        [build-dependencies]
+        build = ">=1.0.0"
+        [target.'cfg(unix)'.dependencies]
+        unix = "1"
+        [workspace.dependencies]
+        shared = "1"
+    "#
+    .parse()
+    .unwrap();
+    let mut names: Vec<_> = loose_dependencies(&manifest)
+        .iter()
+        .map(|line| line.split(' ').next().unwrap().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "any", "build", "by-path", "caret", "dev", "from-git", "partial", "shared", "tilde",
+            "two", "unix"
+        ]
+    );
+}
+
+#[test]
+fn cargo_lock_pins_checksums() {
+    let lock = read_toml("Cargo.lock");
+    let packages = lock["package"].as_array().unwrap();
+    assert!(packages.len() > 1);
+    for package in packages {
+        let Some(source) = package.get("source").and_then(Value::as_str) else {
+            continue; // kd itself
+        };
+        assert_eq!(
+            source, "registry+https://github.com/rust-lang/crates.io-index",
+            "{package}"
+        );
+        assert!(package.get("checksum").is_some(), "{package}");
+    }
+}
