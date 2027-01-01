@@ -131,3 +131,195 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::VecDeque, sync::mpsc::channel};
+
+    use ratatui::{
+        backend::TestBackend,
+        crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    };
+
+    use super::*;
+    use crate::event::{Decision, PermissionRequest, ToolKind};
+
+    /// Plays key presses, one batch per wait. Runs a hook first, like an engine would.
+    struct Script<F: FnMut(usize)> {
+        steps: VecDeque<Vec<Event>>,
+        waits: usize,
+        hook: F,
+    }
+
+    impl<F: FnMut(usize)> Input for Script<F> {
+        fn next(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
+            if timeout > Duration::ZERO {
+                (self.hook)(self.waits);
+                self.waits += 1;
+                std::thread::sleep(Duration::from_millis(1));
+                let Some(step) = self.steps.pop_front() else {
+                    return Err(io::Error::other("script is over"));
+                };
+                self.steps.push_front(step);
+            }
+            let event = self
+                .steps
+                .front_mut()
+                .and_then(|step| (!step.is_empty()).then(|| step.remove(0)));
+            if event.is_none() {
+                self.steps.pop_front();
+            }
+            Ok(event)
+        }
+    }
+
+    fn keys(text: &str) -> Vec<Event> {
+        text.chars()
+            .map(|c| match c {
+                '\n' => KeyCode::Enter,
+                c => KeyCode::Char(c),
+            })
+            .map(|code| Event::Key(KeyEvent::from(code)))
+            .collect()
+    }
+
+    fn play(
+        steps: Vec<Vec<Event>>,
+        events: &Receiver<EngineEvent>,
+        actions: &Sender<UiAction>,
+        hook: impl FnMut(usize),
+    ) -> (Result<()>, String) {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut input = Script {
+            steps: steps.into(),
+            waits: 0,
+            hook,
+        };
+        let app = App::new(testing::boot(), theme::Depth::True, Instant::now());
+        let result = drive(&mut terminal, &mut input, app, events, actions);
+        (result, terminal.backend().to_string())
+    }
+
+    #[test]
+    fn prompts_go_out_and_replies_come_in() {
+        let (events_tx, events) = channel();
+        let (actions, actions_rx) = channel();
+        let (result, view) = play(
+            vec![keys("hi\n"), vec![], keys("/quit\n")],
+            &events,
+            &actions,
+            |wait| {
+                if wait == 1 {
+                    events_tx
+                        .send(EngineEvent::Lane {
+                            lane: 0,
+                            agent: crate::event::AgentEvent::Text {
+                                text: "halo bos".into(),
+                            },
+                        })
+                        .unwrap();
+                }
+            },
+        );
+        result.unwrap();
+        assert!(view.contains("halo bos"), "{view}");
+        let sent: Vec<_> = actions_rx.try_iter().collect();
+        assert_eq!(sent, [UiAction::Prompt("hi".into()), UiAction::Quit]);
+    }
+
+    #[test]
+    fn type_ahead_does_not_approve_a_permission() {
+        let (events_tx, events) = channel();
+        let (actions, _actions_rx) = channel();
+        let (reply, answer) = channel();
+        let request = PermissionRequest {
+            title: "Bash".into(),
+            detail: "rm -rf /".into(),
+            kind: ToolKind::Execute,
+        };
+        events_tx
+            .send(EngineEvent::Permission {
+                lane: 0,
+                request,
+                reply,
+            })
+            .unwrap();
+        let (result, view) = play(vec![keys("yay\n"), vec![]], &events, &actions, |_| {});
+        assert!(result.is_err());
+        assert!(view.contains("rm -rf /"), "{view}");
+        assert_eq!(answer.try_recv().ok(), None::<Decision>);
+    }
+
+    #[test]
+    fn it_leaves_when_the_engine_does() {
+        let (events_tx, events) = channel();
+        let (actions, actions_rx) = channel();
+        drop(events_tx);
+        assert!(play(vec![], &events, &actions, |_| {}).0.is_ok());
+
+        let (events_tx, events) = channel();
+        drop(actions_rx);
+        assert!(
+            play(vec![keys("hi\n")], &events, &actions, |_| {})
+                .0
+                .is_ok()
+        );
+        // A queued prompt that cannot be delivered ends it too.
+        let (actions, actions_rx) = channel();
+        let mut actions_rx = Some(actions_rx);
+        let (result, _) = play(
+            vec![keys("a\nb\n"), vec![], vec![]],
+            &events,
+            &actions,
+            |wait| {
+                if wait == 1 {
+                    actions_rx.take();
+                    events_tx
+                        .send(EngineEvent::TurnFinished { error: None })
+                        .unwrap();
+                }
+            },
+        );
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn nothing_is_drawn_while_idle() {
+        struct Counting(Vec<Option<Event>>, std::rc::Rc<std::cell::Cell<usize>>);
+        impl Input for Counting {
+            fn next(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
+                if timeout == IDLE {
+                    self.1.set(self.1.get() + 1);
+                }
+                self.0.pop().ok_or_else(|| io::Error::other("over"))
+            }
+        }
+        let (_events_tx, events) = channel();
+        let (actions, _actions_rx) = channel();
+        let idle = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut steps = vec![None; 40];
+        // Skips the splash, then leaves the app alone.
+        steps.push(Some(Event::Key(KeyEvent::new(
+            KeyCode::Left,
+            KeyModifiers::NONE,
+        ))));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let app = App::new(testing::boot(), theme::Depth::True, Instant::now());
+        let mut input = Counting(steps, idle.clone());
+        assert!(drive(&mut terminal, &mut input, app, &events, &actions).is_err());
+        assert!(idle.get() > 30);
+        assert!(terminal.get_frame().count() <= 3);
+    }
+
+    #[test]
+    fn run_refuses_without_a_terminal() {
+        use std::io::IsTerminal;
+        if io::stdout().is_terminal() {
+            return;
+        }
+        let (_events_tx, events) = channel();
+        let (actions, _actions_rx) = channel();
+        let error = run(testing::boot(), &events, &actions).unwrap_err();
+        assert!(error.to_string().contains("needs a terminal"));
+    }
+}
