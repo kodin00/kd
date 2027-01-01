@@ -302,6 +302,10 @@ fn applying_asks_in_ask_mode() {
     let mut lead = stage.client("lead");
     let id = delegate(&mut lead, "tukang");
     wait(&mut lead, json!({}));
+    assert!(
+        stage.read("codex-args").contains("workspace-write"),
+        "a worktree is free to edit"
+    );
     for (answer, worked) in [(Decision::Deny, false), (Decision::Once, true)] {
         lead.send(
             "tools/call",

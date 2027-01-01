@@ -404,7 +404,9 @@ impl Worker {
             let base = repo.snapshot(&format!("refs/kd/{session}/{}-base", self.id))?;
             (base.clone(), repo.add_worktree(&path, &base)?)
         };
-        let result = self.ask_agent(tree.workdir(), true, mode);
+        // Edits stay in the worktree until `task_apply` brings them in, and that one asks.
+        let inside = if mode == Mode::Ask { Mode::Edits } else { mode };
+        let result = self.ask_agent(tree.workdir(), true, inside);
         let _guard = lock(&shared.git);
         // Partial work is kept too: the branch outlives a failed or cancelled worker.
         let branch = format!("kd/{session}/{}", self.id);
