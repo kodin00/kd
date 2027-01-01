@@ -99,7 +99,9 @@ fn areas(app: &App, area: Rect, composer_rows: usize, info: bool) -> Areas {
 pub fn render(app: &App, frame: &mut Frame, now: Instant) {
     let area = frame.area();
     let theme = &app.theme;
-    let inner = usize::from(area.width).saturating_sub(5);
+    // Borders and padding on both sides, and the mark in front of the text.
+    let chrome = if area.height >= 9 { 6 } else { 2 };
+    let inner = usize::from(area.width).saturating_sub(chrome);
     let room = if area.width >= WIDE {
         inner - usize::from((area.width / 3).clamp(32, 42))
     } else {
@@ -571,6 +573,18 @@ mod tests {
             now,
         );
         assert!(!cursor(&app).0);
+    }
+
+    #[test]
+    fn a_full_row_in_the_composer_is_not_clipped() {
+        let (mut app, now) = app();
+        for (w, h, room) in [(40, 20, 34), (40, 8, 38)] {
+            for rows in [1, 2] {
+                app.composer.set(&"#".repeat(room * rows - 1));
+                let text = screen(&app, w, h, now);
+                assert_eq!(text.matches('#').count(), room * rows - 1, "{text}");
+            }
+        }
     }
 
     #[test]
