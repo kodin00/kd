@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::{LaneHost, Shared, lock, prompts};
 use crate::{
-    config::{Mode, ProviderId},
+    config::ProviderId,
     event::{AgentEvent, EngineEvent, LaneStatus},
     git::Patch,
     mcp::server::{Tool, Tools},
@@ -404,7 +404,7 @@ impl Worker {
         let shared = &self.host.shared;
         let instructions = prompts::worker(&shared.skills, isolated);
         let mut agent = provider::connect(shared.launch(&self.choice, cwd, instructions, false)?);
-        let reply = agent.turn(&self.brief, Mode::Yolo, &self.host)?;
+        let reply = agent.turn(&self.brief, &self.host)?;
         let images = shared.keep_images(&reply.images, &self.id);
         for path in &images {
             self.host.emit(AgentEvent::Image { path: path.clone() });

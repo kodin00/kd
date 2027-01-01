@@ -22,11 +22,8 @@ use std::{
 use anyhow::{Context, Result};
 
 use crate::{
-    config::{Config, Mode, ProviderId},
-    event::{
-        AgentEvent, Decision, EngineEvent, LaneId, MAIN, ModelInfo, PermissionRequest, UiAction,
-        Usage,
-    },
+    config::{Config, ProviderId},
+    event::{AgentEvent, EngineEvent, LaneId, MAIN, ModelInfo, UiAction, Usage},
     git::Repo,
     mcp::{
         catalog::{self, McpServer},
@@ -205,10 +202,6 @@ impl Host for LaneHost {
         });
     }
 
-    fn ask(&self, _: PermissionRequest) -> Decision {
-        Decision::Once
-    }
-
     fn cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
@@ -326,7 +319,6 @@ impl Engine {
                 UiAction::Cancel => lock(&self.shared.cancel).cancel(),
                 UiAction::ListModels => self.shared.refresh_models(),
                 UiAction::SetModel(wanted) => self.set_model(wanted, busy),
-                UiAction::SetMode(_) | UiAction::SetCrew(_) => {}
                 UiAction::Show(what) => self.shared.notice(self.show(&what)),
                 _ if busy => self.shared.notice("Still working. Cancel first, or wait."),
                 UiAction::Undo => match self.undo() {
@@ -518,7 +510,7 @@ fn turn(shared: &Arc<Shared>, lead: &mut Lead, prompt: &str, cancel: &Cancel) ->
     };
     let mut answer = String::new();
     for wake in 0.. {
-        let reply = match agent.turn(&text, Mode::Yolo, &host) {
+        let reply = match agent.turn(&text, &host) {
             Ok(reply) => reply,
             Err(_) if cancel.is_cancelled() => break,
             Err(error) => return Err(error),

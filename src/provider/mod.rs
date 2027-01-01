@@ -9,7 +9,6 @@ pub mod auth;
 pub mod claude;
 pub mod codex;
 pub mod models;
-pub mod policy;
 pub mod speed;
 
 use std::{collections::BTreeMap, path::PathBuf};
@@ -17,8 +16,8 @@ use std::{collections::BTreeMap, path::PathBuf};
 use anyhow::{Context, Result};
 
 use crate::{
-    config::{Mode, ProviderConfig, ProviderId},
-    event::{AgentEvent, Decision, PermissionRequest},
+    config::{ProviderConfig, ProviderId},
+    event::AgentEvent,
     mcp::catalog::McpServer,
     paths::Paths,
     process::{Spec, which},
@@ -27,8 +26,6 @@ use crate::{
 /// The engine, as seen by a driver.
 pub trait Host: Send + Sync {
     fn emit(&self, event: AgentEvent);
-    /// Blocks until the user answered. Denies when nobody can.
-    fn ask(&self, request: PermissionRequest) -> Decision;
     fn cancelled(&self) -> bool;
 }
 
@@ -42,7 +39,7 @@ pub struct Reply {
 
 /// A conversation with one vendor CLI.
 pub trait Agent: Send {
-    fn turn(&mut self, prompt: &str, mode: Mode, host: &dyn Host) -> Result<Reply>;
+    fn turn(&mut self, prompt: &str, host: &dyn Host) -> Result<Reply>;
 }
 
 /// Everything a driver needs to start.
@@ -163,32 +160,21 @@ pub fn describe(input: &serde_json::Value) -> String {
 
 #[cfg(test)]
 pub mod testing {
-    //! A host that records events and answers from a script.
+    //! A host that records events .
 
     use super::*;
     use crate::process::Cancel;
     use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Mutex};
 
+    #[derive(Default)]
     pub struct Recorder {
         pub events: Mutex<Vec<AgentEvent>>,
-        pub asked: Mutex<Vec<PermissionRequest>>,
-        pub answer: Decision,
         pub cancel: Cancel,
         /// Cancel as soon as this text streams in.
         pub cancel_on: Option<&'static str>,
     }
 
     impl Recorder {
-        pub fn new(answer: Decision) -> Self {
-            Self {
-                events: Mutex::default(),
-                asked: Mutex::default(),
-                answer,
-                cancel: Cancel::default(),
-                cancel_on: None,
-            }
-        }
-
         pub fn text(&self) -> String {
             self.events
                 .lock()
@@ -214,11 +200,6 @@ pub mod testing {
                 self.cancel.cancel();
             }
             self.events.lock().unwrap().push(event);
-        }
-
-        fn ask(&self, request: PermissionRequest) -> Decision {
-            self.asked.lock().unwrap().push(request);
-            self.answer
         }
 
         fn cancelled(&self) -> bool {

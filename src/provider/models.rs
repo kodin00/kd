@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     config::ProviderId,
-    event::{AgentEvent, Decision, ModelInfo, PermissionRequest},
+    event::{AgentEvent, ModelInfo},
     process::{LineChild, Next, Spec},
 };
 
@@ -69,10 +69,6 @@ impl Deadline {
 
 impl Host for Deadline {
     fn emit(&self, _event: AgentEvent) {}
-
-    fn ask(&self, _request: PermissionRequest) -> Decision {
-        Decision::Deny
-    }
 
     fn cancelled(&self) -> bool {
         self.left().is_zero()

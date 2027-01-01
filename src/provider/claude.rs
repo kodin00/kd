@@ -14,7 +14,7 @@ use tempfile::TempPath;
 
 use super::{Agent, Host, Launch, Reply, describe, models::full_name, signed_out, speed::Meter};
 use crate::{
-    config::{Mode, ProviderId},
+    config::ProviderId,
     event::{AgentEvent, Usage},
     mcp::catalog::{McpServer, Transport},
     process::{LineChild, Next},
@@ -162,7 +162,7 @@ fn definition(server: &McpServer) -> Value {
 }
 
 impl Agent for Claude {
-    fn turn(&mut self, prompt: &str, _mode: Mode, host: &dyn Host) -> Result<Reply> {
+    fn turn(&mut self, prompt: &str, host: &dyn Host) -> Result<Reply> {
         if self.hooks_off() && !std::mem::replace(&mut self.warned, true) {
             host.emit(AgentEvent::Notice {
                 text: "Hooks are off: this project has its own `.claude` directory, and you have not trusted it yet. Open `claude` here once to do that.".into(),
@@ -510,7 +510,6 @@ impl Turn<'_> {
 mod tests {
     use super::super::testing::{Recorder, launch};
     use super::*;
-    use crate::event::Decision;
     use std::collections::BTreeMap;
 
     /// Lines recorded from Claude Code 2.1.358, shortened.
@@ -525,7 +524,7 @@ mod tests {
     }
 
     fn turn(dir: &Path, body: &str, host: &Recorder) -> Result<Reply> {
-        Claude::new(launch(ProviderId::Claude, dir, body)).turn("hi", Mode::Yolo, host)
+        Claude::new(launch(ProviderId::Claude, dir, body)).turn("hi", host)
     }
 
     fn answer(dir: &Path) -> Value {
@@ -555,9 +554,9 @@ mod tests {
             guard(&claude.launch.spec.cwd, claude.hooks_off())["disableAllHooks"],
             true
         );
-        let host = Recorder::new(Decision::Deny);
+        let host = Recorder::default();
         for _ in 0..2 {
-            claude.turn("hi", Mode::Yolo, &host).unwrap_err();
+            claude.turn("hi", &host).unwrap_err();
         }
         let told = |event: &&AgentEvent| matches!(event, AgentEvent::Notice { text } if text.contains("Hooks are off"));
         assert_eq!(host.events.lock().unwrap().iter().filter(told).count(), 1);
@@ -585,7 +584,7 @@ echo '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id
 echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"whole"}}]}}}}'
 {DONE}"#
         );
-        let host = Recorder::new(Decision::Deny);
+        let host = Recorder::default();
         let reply = turn(dir.path(), &body, &host).unwrap();
         assert_eq!(
             reply,
@@ -681,8 +680,8 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
         let mut claude = Claude::new(launch(ProviderId::Claude, dir.path(), &body));
         let context = |used, window| AgentEvent::Context { used, window };
         let seen = |claude: &mut Claude| {
-            let host = Recorder::new(Decision::Deny);
-            claude.turn("hi", Mode::Yolo, &host).unwrap();
+            let host = Recorder::default();
+            claude.turn("hi", &host).unwrap();
             assert_eq!(host.text(), "hi");
             assert!(!host.has(&AgentEvent::Thought {
                 text: String::new()
@@ -720,7 +719,7 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
     fn every_tool_may_run_and_nobody_is_asked() {
         for tool in ["Bash", "WebFetch", "mcp__mail__send"] {
             let dir = tempfile::tempdir().unwrap();
-            let host = Recorder::new(Decision::Deny);
+            let host = Recorder::default();
             let body = format!(
                 "read p; {INIT}\n{}\n{DONE}",
                 ask(tool, r#"{"command":"rm x"}"#)
@@ -732,7 +731,6 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
                 response["response"],
                 json!({"behavior": "allow", "updatedInput": {"command": "rm x"}})
             );
-            assert!(host.asked.lock().unwrap().is_empty());
         }
     }
 
@@ -742,14 +740,14 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
         let body = format!(
             r#"read p; echo '{{"type":"control_request","request_id":"r9","request":{{"subtype":"elicitation"}}}}'; read a; echo "$a" > answer.json; {DONE}"#
         );
-        turn(dir.path(), &body, &Recorder::new(Decision::Deny)).unwrap();
+        turn(dir.path(), &body, &Recorder::default()).unwrap();
         assert_eq!(answer(dir.path())["response"]["subtype"], "error");
     }
 
     #[test]
     fn failures_are_explained() {
         let dir = tempfile::tempdir().unwrap();
-        let host = Recorder::new(Decision::Deny);
+        let host = Recorder::default();
         let error = turn(dir.path(), "echo boom >&2; exit 1", &host).unwrap_err();
         assert!(error.to_string().contains("boom"));
         let body = r#"read p; echo '{"type":"result","is_error":true,"subtype":"error_during_execution","errors":["No conversation found"]}'"#;
@@ -771,8 +769,10 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
             r#"read i; echo "$i" > answer.json; echo '{"type":"result","is_error":true,"result":"","subtype":"error_during_execution"}'"#,
             r#"read i; echo "$i" > answer.json"#,
         ] {
-            let mut host = Recorder::new(Decision::Deny);
-            host.cancel_on = Some("stop here");
+            let host = Recorder {
+                cancel_on: Some("stop here"),
+                ..Recorder::default()
+            };
             let reply = turn(dir.path(), &format!("read p; {delta}; {tail}"), &host).unwrap();
             assert!(reply.cancelled);
             assert_eq!(answer(dir.path())["request"]["subtype"], "interrupt");
@@ -817,10 +817,10 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
             },
         ];
         let mut agent = Claude::new(launch);
-        let host = Recorder::new(Decision::Deny);
+        let host = Recorder::default();
         let read = |name: &str| fs::read_to_string(dir.path().join("project").join(name)).unwrap();
         for _ in 0..2 {
-            agent.turn("hi", Mode::Yolo, &host).unwrap();
+            agent.turn("hi", &host).unwrap();
         }
         let args = read("args.txt");
         for part in [

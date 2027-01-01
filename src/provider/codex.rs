@@ -21,7 +21,7 @@ use super::{
     speed::Meter,
 };
 use crate::{
-    config::{Mode, ProviderId},
+    config::ProviderId,
     event::{AgentEvent, ModelInfo, Usage},
     mcp::catalog::{McpServer, Transport},
     process::{LineChild, Next, Spec},
@@ -385,7 +385,7 @@ fn images_in(dir: &Path) -> HashSet<PathBuf> {
 }
 
 impl Agent for Codex {
-    fn turn(&mut self, prompt: &str, _mode: Mode, host: &dyn Host) -> Result<Reply> {
+    fn turn(&mut self, prompt: &str, host: &dyn Host) -> Result<Reply> {
         let cancelled = || Reply {
             cancelled: true,
             ..Reply::default()
@@ -646,7 +646,6 @@ fn tool(item: &Value) -> Option<(String, String)> {
 mod tests {
     use super::super::testing::{Recorder, codex_note as note, codex_server, launch};
     use super::*;
-    use crate::event::Decision;
     use std::collections::BTreeMap;
 
     fn item(stage: &str, body: &str) -> String {
@@ -693,7 +692,7 @@ mod tests {
     }
 
     fn run(launch: Launch, host: &Recorder) -> Result<Reply> {
-        Codex::new(launch).turn("hi", Mode::Yolo, host)
+        Codex::new(launch).turn("hi", host)
     }
 
     /// The order and shapes of a turn recorded from Codex 0.180.0.
@@ -737,8 +736,8 @@ mod tests {
         launch.model = Some("gpt-5.5".into());
         launch.effort = Some("low".into());
         let mut agent = Codex::new(launch);
-        let host = Recorder::new(Decision::Deny);
-        let reply = agent.turn("a cat", Mode::Yolo, &host).unwrap();
+        let host = Recorder::default();
+        let reply = agent.turn("a cat", &host).unwrap();
         assert_eq!(
             (reply.text.as_str(), host.text().as_str()),
             ("two", "one\n\ntwo")
@@ -781,7 +780,6 @@ mod tests {
         ] {
             assert!(host.has(&event), "{event:?}");
         }
-        assert!(host.asked.lock().unwrap().is_empty());
         let opened = params(dir.path(), "thread/start");
         assert_eq!(opened["model"], "gpt-5.5");
         assert_eq!(opened["approvalPolicy"], "never");
@@ -789,8 +787,8 @@ mod tests {
         assert_eq!(turn["effort"], "low");
         assert!(turn["input"][0]["text"].as_str().unwrap().contains("draw"));
         // The same process again: no old images, no second briefing.
-        let host = Recorder::new(Decision::Deny);
-        let reply = agent.turn("more", Mode::Yolo, &host).unwrap();
+        let host = Recorder::default();
+        let reply = agent.turn("more", &host).unwrap();
         assert!(reply.images.is_empty());
         let turn = params(dir.path(), "turn/start");
         assert_eq!(turn["input"][0]["text"], "more");
@@ -810,7 +808,7 @@ mod tests {
         for resume in [None, Some("x-1".to_string())] {
             let mut launch = codex(dir.path(), ":");
             launch.resume = resume;
-            run(launch, &Recorder::new(Decision::Deny)).unwrap();
+            run(launch, &Recorder::default()).unwrap();
         }
         for method in ["thread/start", "thread/resume"] {
             assert_eq!(params(dir.path(), method)["sandbox"], "read-only");
@@ -830,7 +828,7 @@ mod tests {
             let mut launch = codex(dir.path(), turn);
             launch.resume = Some("x-1".into());
             launch.model = Some("gpt-6.3-astra".into());
-            let host = Recorder::new(Decision::Deny);
+            let host = Recorder::default();
             run(launch, &host).unwrap();
             let events = host.events.into_inner().unwrap();
             let usages: Vec<_> = events
@@ -876,7 +874,7 @@ mod tests {
         let mut launch = launch(ProviderId::Codex, dir.path(), &body);
         launch.resume = Some("x-0".into());
         launch.instructions = "be kind".into();
-        let host = Recorder::new(Decision::Deny);
+        let host = Recorder::default();
         run(launch, &host).unwrap();
         assert!(host.events.lock().unwrap().iter().any(
             |event| matches!(event, AgentEvent::Notice { text } if text.contains("no rollout"))
@@ -912,7 +910,7 @@ mod tests {
             at(9_901, &tokens("turn-1", [2, 0, 200], [1, 0, 100])),
         ]
         .join("\n");
-        let host = Recorder::new(Decision::Deny);
+        let host = Recorder::default();
         run(codex(dir.path(), &turn), &host).unwrap();
         let speeds: Vec<_> = host
             .events
@@ -961,7 +959,7 @@ mod tests {
             http("old", "https://x.test/sse", true),
         ];
         let project = launch.project.clone();
-        run(launch, &Recorder::new(Decision::Deny)).unwrap();
+        run(launch, &Recorder::default()).unwrap();
         let read = |name: &str| fs::read_to_string(project.join(name)).unwrap();
         assert!(!read("codex.log").contains("sssh") && !read("codex.args").contains("sssh"));
         assert_eq!(read("env.txt").trim(), "KD_MCP_1_0=sssh-h");
@@ -1003,7 +1001,7 @@ mod tests {
             ask("attestation/generate", "{}"),
         ]
         .join("\n");
-        let host = Recorder::new(Decision::Deny);
+        let host = Recorder::default();
         run(codex(dir.path(), &turn), &host).unwrap();
         let answers: Vec<_> = sent(dir.path())
             .into_iter()
@@ -1028,7 +1026,6 @@ mod tests {
                 json!(-32601),
             ]
         );
-        assert!(host.asked.lock().unwrap().is_empty());
     }
 
     /// Ends the turn by itself, the way Codex reports a failed one.
@@ -1045,7 +1042,7 @@ mod tests {
     #[test]
     fn failures_are_explained() {
         let dir = tempfile::tempdir().unwrap();
-        let host = Recorder::new(Decision::Deny);
+        let host = Recorder::default();
         let explain = |launch: Launch| run(launch, &host).unwrap_err().to_string();
         let retry = note(
             "error",
@@ -1094,10 +1091,12 @@ mod tests {
         let turn = format!(
             "{delta}\nread -r line; printf '%s\\n' \"$line\" >> codex.log\n{stopped}; continue"
         );
-        let mut host = Recorder::new(Decision::Deny);
-        host.cancel_on = Some("stop here");
+        let host = Recorder {
+            cancel_on: Some("stop here"),
+            ..Recorder::default()
+        };
         let mut agent = Codex::new(codex(dir.path(), &turn));
-        let reply = agent.turn("hi", Mode::Yolo, &host).unwrap();
+        let reply = agent.turn("hi", &host).unwrap();
         assert!(reply.cancelled && agent.live.is_some());
         assert_eq!(reply.text, "stop here");
         assert_eq!(
@@ -1106,7 +1105,7 @@ mod tests {
         );
         // Cancelled before the thread even opened.
         let mut agent = Codex::new(launch(ProviderId::Codex, dir.path(), "sleep 30"));
-        assert!(agent.turn("hi", Mode::Yolo, &host).unwrap().cancelled);
+        assert!(agent.turn("hi", &host).unwrap().cancelled);
     }
 
     #[test]
@@ -1139,7 +1138,7 @@ mod tests {
                 .replace("turn-1", "turn-0"),
         ]
         .join("\n");
-        let host = Recorder::new(Decision::Deny);
+        let host = Recorder::default();
         run(codex(dir.path(), &turn), &host).unwrap();
         for event in [
             AgentEvent::Model {

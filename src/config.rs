@@ -75,63 +75,6 @@ impl FromStr for ProviderId {
     }
 }
 
-/// How much the crew may do without asking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    /// Read only. Think, do not touch.
-    Plan,
-    /// Ask before every edit and command.
-    #[default]
-    Ask,
-    /// Edit files freely, ask before commands.
-    Edits,
-    /// Ask nothing.
-    Yolo,
-}
-
-impl Mode {
-    pub const ALL: [Self; 4] = [Self::Plan, Self::Ask, Self::Edits, Self::Yolo];
-
-    #[must_use]
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Plan => "plan",
-            Self::Ask => "ask",
-            Self::Edits => "edits",
-            Self::Yolo => "yolo",
-        }
-    }
-
-    /// The next mode when cycling. Never lands on [`Mode::Yolo`]: that one has to be typed.
-    #[must_use]
-    pub const fn cycle(self) -> Self {
-        match self {
-            Self::Plan => Self::Ask,
-            Self::Ask => Self::Edits,
-            Self::Edits | Self::Yolo => Self::Plan,
-        }
-    }
-}
-
-impl fmt::Display for Mode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.id())
-    }
-}
-
-impl FromStr for Mode {
-    type Err = anyhow::Error;
-
-    fn from_str(value: &str) -> Result<Self> {
-        let value = value.trim().to_ascii_lowercase();
-        Self::ALL
-            .into_iter()
-            .find(|mode| mode.id() == value)
-            .with_context(|| format!("unknown mode `{value}`, pick plan, ask, edits or yolo"))
-    }
-}
-
 /// Per-provider launch settings.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -281,11 +224,6 @@ mod tests {
             assert_eq!(id.to_string().parse::<ProviderId>().unwrap(), id);
             assert!(!id.label().is_empty() && !id.default_bin().is_empty());
         }
-        for mode in Mode::ALL {
-            assert_eq!(mode.to_string().parse::<Mode>().unwrap(), mode);
-            assert_ne!(mode.cycle(), Mode::Yolo);
-        }
-        assert!("nah".parse::<Mode>().is_err());
     }
 
     #[test]

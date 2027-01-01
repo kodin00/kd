@@ -474,10 +474,6 @@ impl App {
                 status,
                 summary,
             } => self.close(lane, status, summary, now),
-            // Agents never ask. A dropped question is a no.
-            EngineEvent::Permission { .. }
-            | EngineEvent::ModeChanged { .. }
-            | EngineEvent::CrewChanged { .. } => {}
             EngineEvent::Notice { text } => {
                 self.switching = false;
                 self.main_mut().push(Item::Notice(text));

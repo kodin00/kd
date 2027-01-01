@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 
 use crate::{
     config::{Config, ProviderId},
-    event::{AgentEvent, Decision, PermissionRequest},
+    event::AgentEvent,
     process::Spec,
     provider::{
         self, Host, Launch,
@@ -24,10 +24,6 @@ struct Quiet {
 
 impl Host for Quiet {
     fn emit(&self, _: AgentEvent) {}
-
-    fn ask(&self, _: PermissionRequest) -> Decision {
-        Decision::Deny
-    }
 
     fn cancelled(&self) -> bool {
         Instant::now() > self.until

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::{Agent, Host, Launch, Reply, describe, models::name_of, signed_out, speed::Meter};
 use crate::{
-    config::{Mode, ProviderId},
+    config::ProviderId,
     event::{AgentEvent, ModelInfo, Usage},
     mcp::catalog::{McpServer, Transport},
     process::{LineChild, Next},
@@ -221,7 +221,7 @@ fn definition(server: &McpServer) -> Value {
 }
 
 impl Agent for Acp {
-    fn turn(&mut self, prompt: &str, _mode: Mode, host: &dyn Host) -> Result<Reply> {
+    fn turn(&mut self, prompt: &str, host: &dyn Host) -> Result<Reply> {
         let mut connection = match self.live.take() {
             Some(connection) => connection,
             None => self.open(host)?,
@@ -668,7 +668,6 @@ impl Sink<'_> {
 mod tests {
     use super::super::testing::{Recorder, launch};
     use super::*;
-    use crate::event::Decision;
     use std::{collections::BTreeMap, fs, path::Path};
 
     const MODELS: &str = r#"{"id":"model","type":"select","currentValue":"gemini-4-argon","options":[{"group":"g","options":[{"value":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"},{"value":"gemini-4-neon","name":"Neon"},{"value":"gemini-4-argon","name":"Argon","description":"Thinks longer"}]}]}"#;
@@ -706,7 +705,7 @@ say() {{ printf '%s\n' "$1"; }}
     }
 
     fn run(dir: &Path, provider: ProviderId, body: &str, host: &Recorder) -> Result<Reply> {
-        Acp::new(launch(provider, dir, body)).turn("hi", Mode::Yolo, host)
+        Acp::new(launch(provider, dir, body)).turn("hi", host)
     }
 
     #[test]
@@ -727,8 +726,8 @@ say() {{ printf '%s\n' "$1"; }}
         let mut launch = launch(ProviderId::Kiro, dir.path(), &body);
         launch.instructions = "be kind".into();
         let mut agent = Acp::new(launch);
-        let host = Recorder::new(Decision::Deny);
-        let reply = agent.turn("hi", Mode::Yolo, &host).unwrap();
+        let host = Recorder::default();
+        let reply = agent.turn("hi", &host).unwrap();
         assert_eq!(
             (reply.text.as_str(), host.text().as_str()),
             ("Done", "Done")
@@ -759,7 +758,7 @@ say() {{ printf '%s\n' "$1"; }}
             assert!(host.has(&event), "{event:?}");
         }
         // The process stays up, and the instructions are only sent once.
-        agent.turn("again", Mode::Yolo, &host).unwrap();
+        agent.turn("again", &host).unwrap();
         assert!(
             host.events
                 .lock()
@@ -793,13 +792,7 @@ say() {{ printf '%s\n' "$1"; }}
         let body = agent(
             "ok 1 '{}'\nok 2 '{\"sessionId\":\"k\"}'\nhear; say '{\"id\":3,\"error\":{\"code\":-32602,\"message\":\"nope\"}}'",
         );
-        let error = run(
-            dir.path(),
-            ProviderId::Kiro,
-            &body,
-            &Recorder::new(Decision::Deny),
-        )
-        .unwrap_err();
+        let error = run(dir.path(), ProviderId::Kiro, &body, &Recorder::default()).unwrap_err();
         assert!(format!("{error:#}").contains("full access"), "{error:#}");
     }
 
@@ -848,8 +841,8 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
                 sse: false,
             },
         ];
-        let host = Recorder::new(Decision::Deny);
-        Acp::new(launch).turn("hi", Mode::Yolo, &host).unwrap();
+        let host = Recorder::default();
+        Acp::new(launch).turn("hi", &host).unwrap();
         assert!(host.has(&AgentEvent::Model {
             name: "Gemini 4 Neon".into()
         }));
@@ -888,7 +881,7 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
             let mut launch = launch(ProviderId::Antigravity, dir.path(), &body);
             launch.model = Some(wanted.into());
             let error = Acp::new(launch)
-                .turn("hi", Mode::Yolo, &Recorder::new(Decision::Deny))
+                .turn("hi", &Recorder::default())
                 .unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
@@ -903,8 +896,8 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
             &kiro("ok 4 '{\"stopReason\":\"end_turn\"}'"),
         );
         launch.effort = Some("max".into());
-        let host = Recorder::new(Decision::Deny);
-        Acp::new(launch).turn("hi", Mode::Yolo, &host).unwrap();
+        let host = Recorder::default();
+        Acp::new(launch).turn("hi", &host).unwrap();
         assert!(
             host.events
                 .lock()
@@ -917,7 +910,7 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
     #[test]
     fn signed_out_says_how_to_sign_in() {
         let dir = tempfile::tempdir().unwrap();
-        let host = Recorder::new(Decision::Deny);
+        let host = Recorder::default();
         for body in [
             "ok 1 '{}'\nhear; say 'Open the following link to authenticate the ACP server: https://accounts.google.com/x'; sleep 9",
             "ok 1 '{}'\nhear; say '{\"id\":2,\"error\":{\"code\":-32000,\"message\":\"auth\"}}'",
@@ -952,11 +945,8 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
         for (body, id, notices) in [(found, "k-0", 0), (lost, "k-9", 1)] {
             let mut launch = launch(ProviderId::Kiro, dir.path(), &body);
             launch.resume = Some("k-0".into());
-            let host = Recorder::new(Decision::Deny);
-            assert_eq!(
-                Acp::new(launch).turn("hi", Mode::Yolo, &host).unwrap().text,
-                ""
-            );
+            let host = Recorder::default();
+            assert_eq!(Acp::new(launch).turn("hi", &host).unwrap().text, "");
             assert!(host.has(&AgentEvent::Session {
                 native_id: id.into()
             }));
@@ -992,11 +982,10 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
                 "hear\n{}\nsay '{{\"id\":4,\"result\":{{\"stopReason\":\"end_turn\"}}}}'",
                 question(r#"{"toolCallId":"x","title":"Write"}"#, options)
             ));
-            let host = Recorder::new(Decision::Deny);
+            let host = Recorder::default();
             run(dir.path(), ProviderId::Kiro, &body, &host).unwrap();
             let outcome = log(dir.path()).pop().unwrap()["result"]["outcome"].clone();
             assert_eq!(outcome["optionId"], chosen, "{options}");
-            assert!(host.asked.lock().unwrap().is_empty());
         }
     }
 
@@ -1034,7 +1023,7 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
             r#"say '{"id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":9,"outputTokens":40}}}'"#,
         ]
         .join("\n"));
-        let host = Recorder::new(Decision::Deny);
+        let host = Recorder::default();
         run(dir.path(), ProviderId::Kiro, &body, &host).unwrap();
         let events = host.events.into_inner().unwrap();
         let contexts: Vec<_> = events
@@ -1062,7 +1051,7 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
 ok 2 '{"sessionId":"a"}'
 ok 3 '{"stopReason":"end_turn","usage":{"inputTokens":10,"cachedReadTokens":30,"outputTokens":4}}'"#,
         );
-        let host = Recorder::new(Decision::Deny);
+        let host = Recorder::default();
         run(dir.path(), ProviderId::Antigravity, &body, &host).unwrap();
         assert!(host.has(&AgentEvent::Usage {
             usage: Usage {
@@ -1084,13 +1073,7 @@ say '{"id":"f","method":"fs/read_text_file","params":{"path":"/etc/passwd"}}'; h
 say '{"method":"_kiro/whatever","params":{}}'
 say '{"id":4,"result":{"stopReason":"refusal"}}'"#,
         );
-        let error = run(
-            dir.path(),
-            ProviderId::Kiro,
-            &body,
-            &Recorder::new(Decision::Deny),
-        )
-        .unwrap_err();
+        let error = run(dir.path(), ProviderId::Kiro, &body, &Recorder::default()).unwrap_err();
         assert!(error.to_string().contains("refused"));
         let log = log(dir.path());
         assert_eq!(log[4]["result"]["action"], "decline");
@@ -1104,15 +1087,17 @@ say '{"id":4,"result":{"stopReason":"refusal"}}'"#,
         let body = kiro(&format!(
             "hear\n{chunk}\nhear; say '{{\"id\":4,\"result\":{{\"stopReason\":\"cancelled\"}}}}'; hear"
         ));
-        let mut host = Recorder::new(Decision::Deny);
-        host.cancel_on = Some("stop");
+        let host = Recorder {
+            cancel_on: Some("stop"),
+            ..Recorder::default()
+        };
         let mut agent = Acp::new(launch(ProviderId::Kiro, dir.path(), &body));
-        let reply = agent.turn("hi", Mode::Yolo, &host).unwrap();
+        let reply = agent.turn("hi", &host).unwrap();
         assert!(reply.cancelled && agent.live.is_some());
         assert_eq!(log(dir.path()).last().unwrap()["method"], "session/cancel");
         // Cancelled before the session even opened.
         let error = Acp::new(launch(ProviderId::Kiro, dir.path(), "sleep 30"))
-            .turn("hi", Mode::Yolo, &host)
+            .turn("hi", &host)
             .unwrap_err();
         assert!(error.to_string().contains("cancelled"));
     }

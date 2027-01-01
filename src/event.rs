@@ -3,11 +3,11 @@
 //! Provider drivers emit [`AgentEvent`]s. The engine tags them with a lane and forwards them as
 //! [`EngineEvent`]s. The TUI and the headless printer only consume those.
 
-use std::{path::PathBuf, sync::mpsc::Sender};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Mode, ProviderId};
+use crate::config::ProviderId;
 
 /// One agent at work. The model the user talks to always has [`MAIN`].
 pub type LaneId = u32;
@@ -49,37 +49,6 @@ pub struct ModelInfo {
     pub about: String,
     /// Reasoning efforts it takes, weakest first.
     pub efforts: Vec<String>,
-}
-
-/// What a tool call does, as far as permissions care.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolKind {
-    Read,
-    Edit,
-    Execute,
-    Other,
-}
-
-/// A provider asking whether a tool may run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PermissionRequest {
-    /// Short tool name, e.g. `Write` or `Run command`.
-    pub title: String,
-    /// The path, command or input the user has to judge.
-    pub detail: String,
-    pub kind: ToolKind,
-}
-
-/// The answer to a [`PermissionRequest`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Decision {
-    Once,
-    /// Allow the same thing until kd exits: this exact command, edits inside the project, or this
-    /// tool. Never persisted.
-    Session,
-    Deny,
 }
 
 /// What a provider driver reports while a turn runs.
@@ -148,9 +117,9 @@ pub enum LaneStatus {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum EngineEvent {
-    /// The orchestrator started working on a prompt.
+    /// The model started working on a prompt.
     TurnStarted,
-    /// The orchestrator is idle again. `error` is set when the turn failed.
+    /// The model is idle again. `error` is set when the turn failed.
     TurnFinished {
         error: Option<String>,
     },
@@ -171,13 +140,6 @@ pub enum EngineEvent {
         status: LaneStatus,
         summary: String,
     },
-    /// Blocks that lane until a [`Decision`] is sent on `reply`. A dropped sender means deny.
-    Permission {
-        lane: LaneId,
-        request: PermissionRequest,
-        #[serde(skip)]
-        reply: Sender<Decision>,
-    },
     /// The user talks to this model from the next prompt on.
     ModelChanged {
         model: ModelInfo,
@@ -188,13 +150,6 @@ pub enum EngineEvent {
         models: Vec<ModelInfo>,
         /// Why there are none, e.g. not installed or not signed in.
         problem: Option<String>,
-    },
-    ModeChanged {
-        mode: Mode,
-    },
-    /// The orchestrator's seat changed, e.g. after `/crew mandor=kiro`.
-    CrewChanged {
-        crew: Vec<(String, String)>,
     },
     /// Engine-level text such as the output of a slash command. May span lines.
     Notice {
@@ -212,14 +167,11 @@ pub enum UiAction {
     ListModels,
     /// Talk to this model from now on: `provider:model[/effort]`, or a name that fits one model.
     SetModel(String),
-    SetMode(Mode),
-    /// `role=provider[:model][/effort]`
-    SetCrew(String),
     /// Restore files to before the last prompt.
     Undo,
     /// Forget the conversation and start a new session.
     NewSession,
-    /// Show `skills`, `mcp`, `crew`, `usage` or `diff`.
+    /// Show `skills`, `mcp`, `usage` or `diff`.
     Show(String),
     Quit,
 }
