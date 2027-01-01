@@ -350,3 +350,227 @@ fn tool(item: &Item, mark: Span<'static>, room: usize, theme: &Theme) -> Line<'s
         mark,
     ])
 }
+
+#[cfg(test)]
+mod tests {
+    use ratatui::crossterm::event::KeyCode;
+
+    use super::*;
+    use crate::{
+        event::{AgentEvent, EngineEvent, LaneStatus},
+        tui::testing::*,
+    };
+
+    fn text(text: &str) -> AgentEvent {
+        AgentEvent::Text { text: text.into() }
+    }
+
+    fn start(name: &str, detail: &str) -> AgentEvent {
+        AgentEvent::ToolStart {
+            id: name.into(),
+            name: name.into(),
+            detail: detail.into(),
+        }
+    }
+
+    #[test]
+    fn a_whole_turn_reads_top_to_bottom() {
+        let (mut app, now) = app();
+        send(&mut app, "fix it\nplease", now);
+        for event in [
+            AgentEvent::Thought {
+                text: "first\nsecond".into(),
+            },
+            start("Read", "src/main.rs"),
+            AgentEvent::ToolEnd {
+                id: "Read".into(),
+                ok: true,
+            },
+            start("Bash", "false"),
+            AgentEvent::ToolEnd {
+                id: "Bash".into(),
+                ok: false,
+            },
+            start("Grep", "x"),
+            text("## Done\nall **good**"),
+            AgentEvent::Image {
+                path: "out/a.png".into(),
+            },
+        ] {
+            agent(&mut app, 0, event, now);
+        }
+        open(&mut app, 1, "tukang", now);
+        close(&mut app, 1, LaneStatus::Done, now + secs(3));
+        let view = screen(&app, 90, 50, now);
+        let mut from = 0;
+        for part in [
+            "┆ boot warning",
+            "▌ fix it",
+            "▌ please",
+            "✺ mandor  Claude Code · opus",
+            "∴ first second",
+            "◎ Read  src/main.rs ···",
+            "· ✓",
+            "❯ Bash  false ···",
+            "· ✗",
+            "⌕ Grep  x ···",
+            "⣷",
+            "◢ Done",
+            "all good",
+            "▣ image  out/a.png",
+            "◢◤ sent ▲ tukang  Antigravity · m1",
+            "│ the job",
+            "✓ ▲ tukang  reported back after 0:03",
+            "│ the report",
+        ] {
+            let at = view[from..].find(part);
+            assert!(at.is_some(), "{part} is missing or early\n{view}");
+            from += at.unwrap();
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_turn_is_marked() {
+        let (mut app, now) = app();
+        send(&mut app, "go", now);
+        app.on_event(EngineEvent::TurnFinished { error: None }, now + secs(64));
+        assert!(screen(&app, 80, 24, now).contains("beres in 1:04"));
+        send(&mut app, "go", now);
+        let error = Some("no credit\ntop up first".into());
+        app.on_event(EngineEvent::TurnFinished { error }, now);
+        let view = screen(&app, 80, 30, now);
+        assert!(view.contains("✗ no credit") && view.contains("    top up first"));
+    }
+
+    #[test]
+    fn thinking_unfolds() {
+        let (mut app, now) = app();
+        let thought = AgentEvent::Thought {
+            text: "first\nsecond".into(),
+        };
+        agent(&mut app, 0, thought, now);
+        assert!(!screen(&app, 80, 24, now).contains("∴ second"));
+        ctrl(&mut app, 't', now);
+        assert!(screen(&app, 80, 24, now).contains("∴ second"));
+    }
+
+    #[test]
+    fn a_worker_has_its_own_transcript() {
+        let (mut app, now) = app();
+        open(&mut app, 1, "tukang", now);
+        agent(&mut app, 1, text("only here"), now);
+        assert!(!screen(&app, 80, 24, now).contains("  only here\n"));
+        press(&mut app, KeyCode::Tab, now);
+        let view = screen(&app, 80, 24, now);
+        for part in ["mandor ▸ ▲ tukang", "▌ job  the job", "only here"] {
+            assert!(view.contains(part), "{part}\n{view}");
+        }
+    }
+
+    #[test]
+    fn terminal_sequences_never_reach_the_screen() {
+        let (mut app, now) = app();
+        let evil = "\x1b]0;pwned\x07\x1b[2J\x1b[31mok\u{9b}1m\u{202e}!";
+        send(&mut app, "go", now);
+        for event in [
+            text(evil),
+            AgentEvent::Thought { text: evil.into() },
+            start(evil, evil),
+            AgentEvent::Image { path: evil.into() },
+            AgentEvent::Notice { text: evil.into() },
+            AgentEvent::Model { name: evil.into() },
+        ] {
+            agent(&mut app, 0, event, now);
+        }
+        app.on_event(EngineEvent::Notice { text: evil.into() }, now);
+        app.on_event(
+            EngineEvent::LaneOpened {
+                lane: 1,
+                role: evil.into(),
+                provider: ProviderId::Kiro,
+                model: Some(evil.into()),
+                title: evil.into(),
+            },
+            now,
+        );
+        app.on_event(
+            EngineEvent::LaneClosed {
+                lane: 1,
+                status: LaneStatus::Done,
+                summary: evil.into(),
+            },
+            now,
+        );
+        let error = Some(evil.into());
+        app.on_event(EngineEvent::TurnFinished { error }, now);
+        app.show_thoughts = true;
+        let view = screen(&app, 120, 60, now);
+        assert!(view.contains("ok!"));
+        for bad in ["pwned", "[2J", "[31m", "\x1b", "\u{9b}", "\u{202e}"] {
+            assert!(!view.contains(bad), "{bad:?}\n{view}");
+        }
+    }
+
+    #[test]
+    fn long_reports_are_cut_with_a_note() {
+        let (mut app, now) = app();
+        open(&mut app, 1, "tukang", now);
+        let summary = (0..30).map(|n| format!("- {n}\n")).collect();
+        app.on_event(
+            EngineEvent::LaneClosed {
+                lane: 1,
+                status: LaneStatus::Done,
+                summary,
+            },
+            now,
+        );
+        assert!(screen(&app, 80, 40, now).contains("… 18 more lines"));
+    }
+
+    #[test]
+    fn notices_keep_their_layout_and_diffs_get_colour() {
+        let (mut app, now) = app();
+        for text in [
+            "Crew\n  mandor  claude",
+            "--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y",
+        ] {
+            app.on_event(EngineEvent::Notice { text: text.into() }, now);
+        }
+        assert!(screen(&app, 80, 24, now).contains("┆   mandor  claude"));
+        let green = frame(&app, 80, 24, now)
+            .content
+            .iter()
+            .any(|cell| cell.symbol() == "y" && cell.fg == app.theme.ok.into());
+        assert!(green);
+    }
+
+    #[test]
+    fn the_tail_stays_in_view_unless_scrolled_up() {
+        let (mut app, now) = app();
+        for n in 0..50 {
+            agent(&mut app, 0, text(&format!("line {n}\n")), now);
+        }
+        assert!(screen(&app, 80, 24, now).contains("line 49"));
+        press(&mut app, KeyCode::PageUp, now);
+        let before = screen(&app, 80, 24, now);
+        assert!(!before.contains("line 49") && before.contains("more, End to follow"));
+        let top = |view: &str| view.lines().nth(3).map(str::to_string);
+        agent(&mut app, 0, text("fresh\n"), now);
+        assert_eq!(top(&screen(&app, 80, 24, now)), top(&before));
+        press(&mut app, KeyCode::End, now);
+        assert!(screen(&app, 80, 24, now).contains("fresh"));
+    }
+
+    #[test]
+    fn blocks_are_folded_once() {
+        let (mut app, now) = app();
+        agent(&mut app, 0, text("hello"), now);
+        let entry = |app: &App| folded(app, app.mandor().entries.last().unwrap(), 40, now);
+        assert!(Rc::ptr_eq(&entry(&app), &entry(&app)));
+        let old = entry(&app);
+        agent(&mut app, 0, text(" there"), now);
+        assert_eq!(entry(&app)[0].to_string(), "  hello there");
+        app.theme = Theme::named("kopi");
+        assert!(!Rc::ptr_eq(&entry(&app), &old));
+    }
+}
