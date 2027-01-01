@@ -267,7 +267,7 @@ fn status(app: &App, area: Rect, buf: &mut Buffer) {
         "" => ("No model", ink(WARN)),
         name => (name, bold(FG)),
     };
-    let branch = app.branch.as_ref().map(|name| format!(" ⎇ {name}"));
+    let branch = app.branch.as_ref().map(|name| format!(" ({name})"));
     let share = |used: u64, window: u64| used as f64 / window as f64 * 100.0;
     let (context, short) = match lane.context {
         None => (None, None),
@@ -412,17 +412,17 @@ mod tests {
     #[test]
     fn the_status_line_drops_the_least_important_first() {
         let (mut app, now) = app();
-        assert_eq!(status_line(&app, 100), "Claude Opus 5.6   shop ⎇ master");
+        assert_eq!(status_line(&app, 100), "Claude Opus 5.6   shop (master)");
         report(&mut app, 0, Some(200_000), now);
         let left = "Claude Opus 5.6   shop";
         for (width, place, facts) in [
             (
                 100,
-                " ⎇ master",
+                " (master)",
                 "ctx 42% (84k/200k)  ↑13.7k ↓2.1k  62 tok/s",
             ),
-            (72, " ⎇ master", "ctx 42% (84k/200k)  ↑13.7k ↓2.1k"),
-            (60, " ⎇ master", "ctx 42% (84k/200k)"),
+            (72, " (master)", "ctx 42% (84k/200k)  ↑13.7k ↓2.1k"),
+            (60, " (master)", "ctx 42% (84k/200k)"),
             (48, "", "ctx 42% (84k/200k)"),
             (38, "", "ctx 42%"),
         ] {

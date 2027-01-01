@@ -336,7 +336,10 @@ impl Offers {
                 model.name = one_line(&model.id);
             }
         }
-        offer.problem = offer.problem.map(|text| one_line(&text));
+        offer.problem = offer.problem.map(|text| match one_line(&text) {
+            text if signed_out(&text) => "Not signed in".into(),
+            text => text,
+        });
         self.forget(offer.provider);
         self.answers.push(offer);
     }
@@ -366,7 +369,11 @@ mod tests {
     fn providers_answer_in_any_order_and_keep_their_place() {
         let (mut app, now) = app();
         send(&mut app, "/model", now);
-        answer(&mut app, ProviderId::Kiro, "Not signed\n in\x1b[2J");
+        answer(
+            &mut app,
+            ProviderId::Kiro,
+            "Kiro is not signed\n in\x1b[2J. Use this",
+        );
         answer(&mut app, ProviderId::Antigravity, "`agy` is not installed");
         offer(&mut app, ProviderId::Claude, now);
         let text = screen(&app, 100, 30, now);
