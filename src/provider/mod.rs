@@ -44,7 +44,7 @@ pub trait Agent: Send {
 }
 
 /// Everything a driver needs to start.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Launch {
     pub provider: ProviderId,
     pub spec: Spec,

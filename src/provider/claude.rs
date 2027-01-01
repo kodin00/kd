@@ -115,7 +115,10 @@ fn definition(server: &McpServer) -> Value {
         Transport::Stdio { command, args, env } => {
             json!({"type": "stdio", "command": command, "args": args, "env": env})
         }
-        Transport::Http { url, headers } => json!({"type": "http", "url": url, "headers": headers}),
+        Transport::Http { url, headers } => {
+            let kind = if server.sse { "sse" } else { "http" };
+            json!({"type": kind, "url": url, "headers": headers})
+        }
     }
 }
 
@@ -566,6 +569,7 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
                 },
                 source: "codex".into(),
                 trusted: true,
+                sse: false,
             },
             McpServer {
                 name: "web".into(),
@@ -575,6 +579,7 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
                 },
                 source: "kiro".into(),
                 trusted: true,
+                sse: false,
             },
         ];
         let mut agent = Claude::new(launch);

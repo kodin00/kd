@@ -171,7 +171,8 @@ fn definition(server: &McpServer) -> Value {
             json!({"name": server.name, "command": command, "args": args, "env": pairs(env)})
         }
         Transport::Http { url, headers } => {
-            json!({"type": "http", "name": server.name, "url": url, "headers": pairs(headers)})
+            let kind = if server.sse { "sse" } else { "http" };
+            json!({"type": kind, "name": server.name, "url": url, "headers": pairs(headers)})
         }
     }
 }
@@ -838,6 +839,7 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
                 },
                 source: "claude".into(),
                 trusted: true,
+                sse: false,
             },
             McpServer {
                 name: "h".into(),
@@ -847,6 +849,7 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
                 },
                 source: "claude".into(),
                 trusted: true,
+                sse: false,
             },
         ];
         let host = Recorder::new(Decision::Deny);

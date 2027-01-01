@@ -98,6 +98,8 @@ impl Codex {
                 quote(&self.launch.kd.to_string_lossy()),
                 quote(&server.name)
             ),
+            // Codex only speaks streamable HTTP.
+            Transport::Http { .. } if server.sse => return None,
             // A URL with credentials in it has no safe way in.
             Transport::Http { url, .. } if url.contains(['?', '@']) => return None,
             Transport::Http { url, headers } => {
@@ -449,6 +451,7 @@ echo '{"type":"item.completed","item":{"id":"i7","type":"agent_message","text":"
             },
             source: "claude".into(),
             trusted: true,
+            sse: false,
         };
         launch.mcp = vec![
             McpServer {
@@ -460,6 +463,7 @@ echo '{"type":"item.completed","item":{"id":"i7","type":"agent_message","text":"
                 },
                 source: "claude".into(),
                 trusted: true,
+                sse: false,
             },
             http("web", "https://x.test/mcp"),
             http("leaky", "https://x.test/mcp?key=sssh-u"),
