@@ -338,7 +338,7 @@ fn finished_workers_wake_the_lead() {
 #[test]
 fn workers_queue_fail_and_stop() {
     let stage = Stage::new(
-        &claude(HOLD, "ok"),
+        &claude("read -r interrupt", "ok"),
         &codex(r#"echo half > made.txt; sleep 30"#, "never"),
         Mode::Yolo,
         true,
@@ -395,7 +395,7 @@ fn workers_queue_fail_and_stop() {
     let start = Instant::now();
     stage.act(UiAction::Cancel);
     stage.finished();
-    assert!(start.elapsed() < Duration::from_secs(15));
+    assert!(start.elapsed() < Duration::from_secs(4));
     assert!(
         lock(&stage.shared.tasks)
             .iter()
