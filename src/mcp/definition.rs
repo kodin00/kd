@@ -7,6 +7,9 @@ use serde_json::Value;
 
 use super::catalog::Transport;
 
+/// An environment lookup, injected so tests never touch the real environment.
+pub(super) type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+
 /// Reads an entry as written. Every harness uses the same shape with different key names.
 ///
 /// Errors never quote values: they can be tokens.
@@ -30,6 +33,82 @@ pub(super) fn parse(raw: &Value) -> Result<Transport> {
         return Ok(Transport::Http { url, headers });
     }
     bail!("needs a `command` or a `url`")
+}
+
+/// Fills in `${VAR}` and `${VAR:-default}`. Like Claude Code, an unset variable without a default
+/// stays as written; its name lands in `missing`.
+pub(super) fn expand(transport: Transport, env: Env, missing: &mut Vec<String>) -> Transport {
+    rewrite(transport, &mut |text| {
+        substitute(text, |name, default| {
+            let value = env(name).or_else(|| default.map(String::from));
+            if value.is_none() {
+                missing.push(name.to_string());
+            }
+            value
+        })
+    })
+}
+
+/// The variables a definition would read, sorted. Worth knowing before trusting it.
+pub(super) fn references(transport: &Transport) -> Vec<String> {
+    let mut names = Vec::new();
+    rewrite(transport.clone(), &mut |text| {
+        substitute(text, |name, _| {
+            names.push(name.to_string());
+            None
+        })
+    });
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn rewrite(transport: Transport, edit: &mut dyn FnMut(&str) -> String) -> Transport {
+    let values = |map: BTreeMap<String, String>, edit: &mut dyn FnMut(&str) -> String| {
+        map.into_iter()
+            .map(|(key, value)| (key, edit(&value)))
+            .collect()
+    };
+    match transport {
+        Transport::Stdio { command, args, env } => Transport::Stdio {
+            command: edit(&command),
+            args: args.iter().map(|arg| edit(arg)).collect(),
+            env: values(env, edit),
+        },
+        Transport::Http { url, headers } => Transport::Http {
+            url: edit(&url),
+            headers: values(headers, edit),
+        },
+    }
+}
+
+/// Replaces each `${name}` or `${name:-default}` that `value` answers. Results are not expanded
+/// again, so a variable cannot pull in another one.
+fn substitute(text: &str, mut value: impl FnMut(&str, Option<&str>) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("${") {
+        out.push_str(before);
+        let Some((inner, tail)) = after.split_once('}') else {
+            rest = &rest[before.len()..];
+            break;
+        };
+        let (name, default) = match inner.split_once(":-") {
+            Some((name, default)) => (name, Some(default)),
+            None => (inner, None),
+        };
+        match is_variable(name).then(|| value(name, default)).flatten() {
+            Some(value) => out.push_str(&value),
+            None => out.extend(["${", inner, "}"]),
+        }
+        rest = tail;
+    }
+    out + rest
+}
+
+fn is_variable(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn list(raw: &Value, key: &str) -> Result<Vec<String>> {
@@ -64,6 +143,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn env(name: &str) -> Option<String> {
+        match name {
+            "TOKEN" => Some("s3cret".into()),
+            "NESTED" => Some("${TOKEN}".into()),
+            "EMPTY" => Some(String::new()),
+            _ => None,
+        }
+    }
 
     fn map(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
         entries
@@ -114,5 +202,43 @@ mod tests {
             let error = parse(&raw).unwrap_err().to_string();
             assert!(!error.contains("hunter2"), "{error}");
         }
+    }
+
+    #[test]
+    fn substitutes_like_claude() {
+        let mut missing = Vec::new();
+        let mut run = |text: &str| {
+            let Transport::Http { url, .. } = expand(http(text, &[]), &env, &mut missing) else {
+                unreachable!()
+            };
+            url
+        };
+        for (text, want) in [
+            ("a ${TOKEN}/${TOKEN}!", "a s3cret/s3cret!"),
+            ("${NOPE:-https://d}", "https://d"),
+            ("${TOKEN:-d}", "s3cret"),
+            ("${EMPTY:-d}", ""),
+            ("${NESTED}", "${TOKEN}"),
+            ("${NOPE}", "${NOPE}"),
+            ("${not a var} $TOKEN", "${not a var} $TOKEN"),
+            ("x${TOKEN", "x${TOKEN"),
+        ] {
+            assert_eq!(run(text), want);
+        }
+        assert_eq!(missing, ["NOPE"]);
+    }
+
+    #[test]
+    fn every_field_is_expanded_and_referenced() {
+        let stdio = Transport::Stdio {
+            command: "${A}".into(),
+            args: vec!["${B:-hunter2}".into(), "${A}".into()],
+            env: map(&[("X", "${C}")]),
+        };
+        assert_eq!(references(&stdio), ["A", "B", "C"]);
+        assert_eq!(references(&http("${U}", &[("X", "${H}")])), ["H", "U"]);
+        let want = http("s3cret", &[("X", "s3cret")]);
+        let raw = http("${TOKEN}", &[("X", "${TOKEN}")]);
+        assert!(expand(raw, &env, &mut Vec::new()) == want);
     }
 }
