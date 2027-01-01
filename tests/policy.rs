@@ -279,6 +279,22 @@ fn rust_is_the_same_everywhere() {
 }
 
 #[test]
+fn mise_is_the_same_everywhere() {
+    let config = read_toml("mise.toml");
+    let wanted = format!("version: {}", config["min_version"].as_str().unwrap());
+    for path in workflows() {
+        let text = read(&path);
+        for step in text.split("uses: jdx/mise-action@").skip(1) {
+            let version = step
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("version:"));
+            assert_eq!(version, Some(wanted.as_str()), "{}", path.display());
+        }
+    }
+}
+
+#[test]
 fn actions_are_commits() {
     let mut pins = 0;
     for path in workflows() {
