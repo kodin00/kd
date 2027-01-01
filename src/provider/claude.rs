@@ -136,6 +136,7 @@ impl Agent for Claude {
             mode,
             host,
             streamed: false,
+            spoke: false,
             tools: HashSet::new(),
         }
         .run(&mut child, &mut self.session);
@@ -149,6 +150,8 @@ struct Turn<'a> {
     host: &'a dyn Host,
     /// Whether the current message already arrived as deltas.
     streamed: bool,
+    /// Any reply text reached the user this turn.
+    spoke: bool,
     tools: HashSet<String>,
 }
 
@@ -222,6 +225,7 @@ impl Turn<'_> {
         let delta = &event["delta"];
         if let Some(text) = delta["text"].as_str() {
             self.streamed = true;
+            self.spoke = true;
             self.host.emit(AgentEvent::Text {
                 text: text.to_string(),
             });
@@ -248,6 +252,7 @@ impl Turn<'_> {
             match block["type"].as_str() {
                 Some("text") if !self.streamed => {
                     if let Some(text) = block["text"].as_str() {
+                        self.spoke = true;
                         self.host.emit(AgentEvent::Text {
                             text: text.to_string(),
                         });
@@ -369,6 +374,10 @@ impl Turn<'_> {
                 .unwrap_or_default()
                 .to_string();
             bail!("Claude Code: {reason}");
+        }
+        // Claude Code answers its own slash commands without a message.
+        if !self.spoke && !text.is_empty() {
+            self.host.emit(AgentEvent::Text { text: text.clone() });
         }
         Ok(Reply {
             text,
