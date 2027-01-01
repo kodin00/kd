@@ -1,5 +1,11 @@
 //! The terminal interface.
 
+mod command;
+mod composer;
+mod markdown;
+mod text;
+mod theme;
+
 use std::sync::mpsc::{Receiver, Sender};
 
 use anyhow::Result;
