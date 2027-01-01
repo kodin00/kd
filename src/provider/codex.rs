@@ -94,8 +94,9 @@ impl Codex {
     ) -> Option<String> {
         Some(match &server.transport {
             Transport::Stdio { .. } => format!(
-                "{{command={},args=[\"mcp\",\"exec\",{}]}}",
+                "{{command={},args=[\"--dir\",{},\"mcp\",\"exec\",{}]}}",
                 quote(&self.launch.kd.to_string_lossy()),
+                quote(&self.launch.project.to_string_lossy()),
                 quote(&server.name)
             ),
             // Codex only speaks streamable HTTP.

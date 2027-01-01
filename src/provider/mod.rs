@@ -58,6 +58,8 @@ pub struct Launch {
     pub mcp: Vec<McpServer>,
     /// Socket of kd's own MCP server.
     pub socket: Option<PathBuf>,
+    /// The user's project. The working directory may be a worktree of it.
+    pub project: PathBuf,
     /// This kd executable, which providers run as the MCP bridge.
     pub kd: PathBuf,
     /// Private directory for files that may hold secrets.
@@ -227,7 +229,7 @@ pub mod testing {
             provider,
             spec: Spec {
                 program: bin,
-                cwd: project,
+                cwd: project.clone(),
                 ..Spec::default()
             },
             model: None,
@@ -236,6 +238,7 @@ pub mod testing {
             resume: None,
             mcp: Vec::new(),
             socket: None,
+            project,
             kd: "/opt/kd".into(),
             scratch: dir.to_path_buf(),
             codex_home: dir.join("codex"),

@@ -130,6 +130,7 @@ impl Shared {
             },
             model: role.model.clone(),
             effort: role.effort.clone(),
+            project: self.paths.project.clone(),
             instructions,
             resume: None,
             // The provider loads its own servers. Untrusted ones are never started.
