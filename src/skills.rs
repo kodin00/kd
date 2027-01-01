@@ -1,4 +1,4 @@
-//! Skills installed for other harnesses, shared with the whole crew.
+//! Skills installed for other harnesses, shared with every model.
 
 mod frontmatter;
 mod plugins;

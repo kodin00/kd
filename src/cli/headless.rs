@@ -1,11 +1,11 @@
-//! `kd run`: the orchestrator's words on standard output, everything else on standard error.
+//! `kd run`: the model's words on standard output, everything else on standard error.
 
 use std::{collections::HashMap, io::Write, sync::mpsc::Receiver};
 
 use anyhow::Result;
 
 use crate::{
-    event::{AgentEvent, EngineEvent, LaneId, LaneStatus, MANDOR},
+    event::{AgentEvent, EngineEvent, LaneId, LaneStatus, MAIN},
     tui::text::{clean, one_line, truncate},
 };
 
@@ -17,7 +17,7 @@ pub struct Printer<'a> {
     style: Style,
     out: &'a mut dyn Write,
     err: &'a mut dyn Write,
-    /// Role and title of each worker.
+    /// Model and title of each worker.
     lanes: HashMap<LaneId, (String, String)>,
     /// The reply stopped in the middle of a line.
     open_line: bool,
@@ -55,32 +55,21 @@ impl<'a> Printer<'a> {
         match event {
             EngineEvent::Lane { lane, agent } => self.agent(*lane, agent),
             EngineEvent::LaneOpened {
-                lane,
-                role,
-                provider,
-                model,
-                title,
-            } if *lane != MANDOR => {
-                self.lanes.insert(*lane, (one_line(role), one_line(title)));
-                let model = model
-                    .as_ref()
-                    .map(|model| format!(":{model}"))
-                    .unwrap_or_default();
-                let seat = self
-                    .style
-                    .dim(&one_line(&format!("{}{model}", provider.id())));
-                let (role, title) = self.names(*lane);
-                self.note(&format!("{} {role} {title} {seat}", self.style.crew("◆")))
+                lane, name, title, ..
+            } if *lane != MAIN => {
+                self.lanes.insert(*lane, (one_line(name), one_line(title)));
+                let (name, title) = self.names(*lane);
+                self.note(&format!("{} {name} {title}", self.style.agent("◆")))
             }
-            EngineEvent::LaneClosed { lane, status, .. } if *lane != MANDOR => {
+            EngineEvent::LaneClosed { lane, status, .. } if *lane != MAIN => {
                 let mark = match status {
                     LaneStatus::Done => self.style.good("✓"),
                     LaneStatus::Running => self.style.dim("…"),
                     LaneStatus::Failed => self.style.bad("✗"),
                     LaneStatus::Cancelled => self.style.warn("■"),
                 };
-                let (role, title) = self.names(*lane);
-                self.note(&format!("{mark} {role} {title}"))
+                let (name, title) = self.names(*lane);
+                self.note(&format!("{mark} {name} {title}"))
             }
             EngineEvent::Notice { text } => self.warning(text),
             EngineEvent::TurnFinished { error } => {
@@ -96,7 +85,7 @@ impl<'a> Printer<'a> {
 
     fn agent(&mut self, lane: LaneId, event: &AgentEvent) -> Result<()> {
         match event {
-            AgentEvent::Text { text } if lane == MANDOR => {
+            AgentEvent::Text { text } if lane == MAIN => {
                 // Escape sequences cannot hide in the seam of two deltas: both lose their control
                 // characters.
                 let text = clean(text);
@@ -107,7 +96,7 @@ impl<'a> Printer<'a> {
                 Ok(())
             }
             AgentEvent::ToolStart { name, detail, .. } => {
-                let who = if lane == MANDOR {
+                let who = if lane == MAIN {
                     String::new()
                 } else {
                     format!("{} ", self.names(lane).0)
@@ -125,8 +114,8 @@ impl<'a> Printer<'a> {
     }
 
     fn names(&self, lane: LaneId) -> (String, String) {
-        let (role, title) = self.lanes.get(&lane).cloned().unwrap_or_default();
-        (self.style.crew(&role), title)
+        let (name, title) = self.lanes.get(&lane).cloned().unwrap_or_default();
+        (self.style.agent(&name), title)
     }
 
     fn warning(&mut self, text: &str) -> Result<()> {
@@ -151,10 +140,7 @@ impl<'a> Printer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::ProviderId,
-        event::{PermissionRequest, ToolKind, Usage},
-    };
+    use crate::{config::ProviderId, event::Usage};
     use std::sync::mpsc;
 
     fn play(json: bool, events: Vec<EngineEvent>) -> (bool, String, String) {
@@ -185,9 +171,9 @@ mod tests {
     fn opened(lane: LaneId) -> EngineEvent {
         EngineEvent::LaneOpened {
             lane,
-            role: "tukang".into(),
+            name: "Gemini 4 Neon".into(),
             provider: ProviderId::Antigravity,
-            model: Some("neon".into()),
+            model: Some("gemini-4-neon".into()),
             title: "build\x1b[2J it".into(),
         }
     }
@@ -206,11 +192,10 @@ mod tests {
             false,
             vec![
                 EngineEvent::TurnStarted,
-                opened(MANDOR),
-                lane(MANDOR, text("On it\x1b]0;")),
-                lane(MANDOR, text("evil\x07.")),
+                lane(MAIN, text("On it\x1b]0;")),
+                lane(MAIN, text("evil\x07.")),
                 lane(
-                    MANDOR,
+                    MAIN,
                     AgentEvent::ToolStart {
                         id: "1".into(),
                         name: "Bash".into(),
@@ -249,11 +234,11 @@ mod tests {
                 closed(1, LaneStatus::Failed),
                 closed(1, LaneStatus::Cancelled),
                 closed(1, LaneStatus::Running),
-                closed(MANDOR, LaneStatus::Done),
+                closed(MAIN, LaneStatus::Done),
                 EngineEvent::Notice {
                     text: "note".into(),
                 },
-                lane(MANDOR, text("Done.")),
+                lane(MAIN, text("Done.")),
                 EngineEvent::TurnFinished { error: None },
             ],
         );
@@ -264,14 +249,14 @@ mod tests {
             "{out}"
         );
         for part in [
-            "◆ tukang build it antigravity:neon",
+            "◆ Gemini 4 Neon build it",
             "· Bash ls -la",
-            "tukang · Edit a.rs",
+            "Gemini 4 Neon · Edit a.rs",
             "▣ /p/cat.png",
             "! slow",
-            "✓ tukang",
-            "✗ tukang",
-            "■ tukang",
+            "✓ Gemini 4 Neon",
+            "✗ Gemini 4 Neon",
+            "■ Gemini 4 Neon",
             "! note",
         ] {
             assert!(err.contains(part), "{part} in {err}");
@@ -291,21 +276,11 @@ mod tests {
 
     #[test]
     fn json_is_one_event_per_line() {
-        let (reply, _) = mpsc::channel();
-        let request = PermissionRequest {
-            title: "Bash".into(),
-            detail: "ls".into(),
-            kind: ToolKind::Execute,
-        };
         let (failed, out, err) = play(
             true,
             vec![
-                lane(MANDOR, text("hi\n")),
-                EngineEvent::Permission {
-                    lane: MANDOR,
-                    request,
-                    reply,
-                },
+                lane(MAIN, text("hi\n")),
+                opened(1),
                 EngineEvent::TurnFinished { error: None },
             ],
         );
@@ -315,7 +290,7 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(lines[0]["agent"]["text"], "hi\n");
-        assert_eq!(lines[1]["request"]["kind"], "execute");
+        assert_eq!(lines[1]["name"], "Gemini 4 Neon");
         assert_eq!(lines[2]["event"], "turn_finished");
     }
 }

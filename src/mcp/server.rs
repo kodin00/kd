@@ -1,4 +1,4 @@
-//! kd's own MCP server. This is how an orchestrator from one vendor hires workers from another.
+//! kd's own MCP server. This is how a model from one vendor delegates to another.
 //!
 //! Each provider starts `kd bridge <socket>` as a plain stdio MCP server. The bridge only copies
 //! bytes to a Unix socket in a private directory; the protocol is handled here, inside the kd that
@@ -263,8 +263,8 @@ pub mod tests {
         client.send("server/discover", json!({}));
         assert_eq!(client.read()["error"]["code"], -32601);
         assert_eq!(
-            client.call("echo", json!({"text": "halo"})),
-            Ok("halo".into())
+            client.call("echo", json!({"text": "hello"})),
+            Ok("hello".into())
         );
         assert_eq!(client.call("nope", json!({})), Err("no tool `nope`".into()));
     }

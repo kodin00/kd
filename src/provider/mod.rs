@@ -8,15 +8,16 @@ pub mod acp;
 pub mod auth;
 pub mod claude;
 pub mod codex;
-pub mod policy;
+pub mod models;
+pub mod speed;
 
 use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::{Context, Result};
 
 use crate::{
-    config::{Mode, ProviderConfig, ProviderId},
-    event::{AgentEvent, Decision, PermissionRequest},
+    config::{ProviderConfig, ProviderId},
+    event::AgentEvent,
     mcp::catalog::McpServer,
     paths::Paths,
     process::{Spec, which},
@@ -25,8 +26,6 @@ use crate::{
 /// The engine, as seen by a driver.
 pub trait Host: Send + Sync {
     fn emit(&self, event: AgentEvent);
-    /// Blocks until the user answered. Denies when nobody can.
-    fn ask(&self, request: PermissionRequest) -> Decision;
     fn cancelled(&self) -> bool;
 }
 
@@ -40,7 +39,7 @@ pub struct Reply {
 
 /// A conversation with one vendor CLI.
 pub trait Agent: Send {
-    fn turn(&mut self, prompt: &str, mode: Mode, host: &dyn Host) -> Result<Reply>;
+    fn turn(&mut self, prompt: &str, host: &dyn Host) -> Result<Reply>;
 }
 
 /// Everything a driver needs to start.
@@ -99,6 +98,14 @@ pub fn locate(
     })
 }
 
+/// What to tell a user whose provider has no sign-in.
+fn signed_out(id: ProviderId) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} is not signed in. Use `/login {id}`, or run `kd login {id}` in a shell",
+        id.label()
+    )
+}
+
 /// Environment for a provider's process.
 #[must_use]
 pub fn environment(id: ProviderId, config: &ProviderConfig) -> BTreeMap<String, Option<String>> {
@@ -124,7 +131,7 @@ pub fn environment(id: ProviderId, config: &ProviderConfig) -> BTreeMap<String, 
 /// One line that says what a tool call is about.
 #[must_use]
 pub fn describe(input: &serde_json::Value) -> String {
-    const KEYS: [&str; 12] = [
+    const KEYS: [&str; 13] = [
         "command",
         "cmd",
         "CommandLine",
@@ -136,6 +143,7 @@ pub fn describe(input: &serde_json::Value) -> String {
         "query",
         "description",
         "task",
+        "task_id",
         "name",
     ];
     KEYS.iter()
@@ -144,6 +152,12 @@ pub fn describe(input: &serde_json::Value) -> String {
             || match input {
                 serde_json::Value::Null => String::new(),
                 serde_json::Value::Object(map) if map.is_empty() => String::new(),
+                serde_json::Value::Object(map) if map.contains_key("task_ids") => {
+                    let ids = map["task_ids"].as_array().into_iter().flatten();
+                    ids.filter_map(|id| id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
                 serde_json::Value::String(text) => text.clone(),
                 other => other.to_string(),
             },
@@ -153,32 +167,21 @@ pub fn describe(input: &serde_json::Value) -> String {
 
 #[cfg(test)]
 pub mod testing {
-    //! A host that records events and answers from a script.
+    //! A host that records events .
 
     use super::*;
     use crate::process::Cancel;
     use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Mutex};
 
+    #[derive(Default)]
     pub struct Recorder {
         pub events: Mutex<Vec<AgentEvent>>,
-        pub asked: Mutex<Vec<PermissionRequest>>,
-        pub answer: Decision,
         pub cancel: Cancel,
         /// Cancel as soon as this text streams in.
         pub cancel_on: Option<&'static str>,
     }
 
     impl Recorder {
-        pub fn new(answer: Decision) -> Self {
-            Self {
-                events: Mutex::default(),
-                asked: Mutex::default(),
-                answer,
-                cancel: Cancel::default(),
-                cancel_on: None,
-            }
-        }
-
         pub fn text(&self) -> String {
             self.events
                 .lock()
@@ -206,11 +209,6 @@ pub mod testing {
             self.events.lock().unwrap().push(event);
         }
 
-        fn ask(&self, request: PermissionRequest) -> Decision {
-            self.asked.lock().unwrap().push(request);
-            self.answer
-        }
-
         fn cancelled(&self) -> bool {
             self.cancel.is_cancelled()
         }
@@ -221,6 +219,40 @@ pub mod testing {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A `codex app-server` as a shell script. The code in `turn` runs for every turn, with the
+    /// request in `$line`; `say` sends a line, and `continue` skips the regular end of the turn.
+    /// Arguments and requests are logged in the working directory.
+    pub fn codex_server(turn: &str) -> String {
+        let done = codex_note(
+            "turn/completed",
+            r#""turn":{"id":"turn-1","status":"completed","error":null}"#,
+        );
+        format!(
+            r#"say() {{ printf '%s\n' "$1"; }}
+echo "$@" >> codex.args
+while read -r line; do
+printf '%s\n' "$line" >> codex.log
+id=$(printf '%s' "$line" | sed 's/^{{"id":\([0-9]*\).*/\1/')
+case "$line" in
+*'"method":"initialize"'*) say '{{"id":'$id',"result":{{}}}}' ;;
+*'"method":"account/read"'*) say '{{"id":'$id',"result":{{"account":{{"type":"chatgpt"}},"requiresOpenaiAuth":true}}}}' ;;
+*'"method":"thread/start"'*) say '{{"id":'$id',"result":{{"thread":{{"id":"x-1"}},"model":"gpt-6.2-sol"}}}}' ;;
+*'"method":"thread/resume"'*) say '{{"id":'$id',"result":{{"thread":{{"id":"x-1"}},"model":"gpt-6.2-sol"}}}}' ;;
+*'"method":"turn/start"'*) say '{{"id":'$id',"result":{{"turn":{{"id":"turn-1"}}}}}}'
+{turn}
+{done} ;;
+esac
+done"#
+        )
+    }
+
+    /// Shell code for [`codex_server`] that sends a notification about its thread and turn.
+    pub fn codex_note(method: &str, fields: &str) -> String {
+        format!(
+            r#"say '{{"method":"{method}","params":{{"threadId":"x-1","turnId":"turn-1",{fields}}}}}'"#
+        )
     }
 
     /// A launch whose CLI is the given script.
@@ -263,6 +295,8 @@ mod tests {
             describe(&json!({"description": "d", "command": "ls"})),
             "ls"
         );
+        assert_eq!(describe(&json!({"task_id": "t1"})), "t1");
+        assert_eq!(describe(&json!({"task_ids": ["t1", "t2"]})), "t1, t2");
         assert_eq!(describe(&json!({"a": 1})), r#"{"a":1}"#);
         assert_eq!(describe(&json!("x")), "x");
         assert_eq!(describe(&json!({})) + &describe(&json!(null)), "");

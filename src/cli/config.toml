@@ -1,22 +1,9 @@
 # Your settings for kd. Everything here is a default, delete what you do not change.
 
-# What the crew may do without asking: plan, ask, edits or yolo.
-mode = "ask"
-
-# How many workers may run at once.
+# How many delegated tasks may run at once.
 max_parallel = 4
 
 # A vendor CLI somewhere else, or a second account. Not for secrets.
 # [providers.claude]
 # bin = "~/bin/claude"
 # env = { CLAUDE_CONFIG_DIR = "/home/you/.claude-work" }
-
-# crew
-# The crew. `mandor` talks to you and hands out the work. Name the others as you like.
-#
-#   provider    claude, antigravity, kiro or codex
-#   model       what that CLI calls its models, its default when left out
-#   effort      for models that take one
-#   about       tells the mandor when to use this member
-#   isolation   "worktree" gives every task its own git worktree, "shared" works in place
-

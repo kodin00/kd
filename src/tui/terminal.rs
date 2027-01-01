@@ -20,7 +20,7 @@ use ratatui::{
         cursor::Show,
         event::{
             self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
-            EnableMouseCapture, Event,
+            EnableMouseCapture, Event, KeyCode, KeyEventKind,
         },
         execute,
         terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -39,6 +39,30 @@ impl Input for Keyboard {
             None
         })
     }
+
+    fn suspend(&mut self, body: &mut dyn FnMut()) -> io::Result<()> {
+        restore();
+        body();
+        println!("\nPress Enter to go back to kd.");
+        // Raw mode first: it hands over keys that were typed without an Enter, to be dropped.
+        enable_raw_mode()?;
+        drain()?;
+        while !is_enter(&event::read()?) {}
+        enter()?;
+        drain()
+    }
+}
+
+fn is_enter(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press)
+}
+
+/// Drops everything the user typed so far.
+fn drain() -> io::Result<()> {
+    while event::poll(Duration::ZERO)? {
+        event::read()?;
+    }
+    Ok(())
 }
 
 /// Whether the terminal is set up and still has to be put back.
@@ -51,6 +75,17 @@ impl Drop for Restore {
     fn drop(&mut self) {
         restore();
     }
+}
+
+fn enter() -> io::Result<()> {
+    ACTIVE.store(true, Ordering::SeqCst);
+    enable_raw_mode()?;
+    execute!(
+        stdout(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )
 }
 
 fn restore() {
@@ -88,14 +123,7 @@ pub fn with(
     }));
     let result = {
         let _restore = Restore;
-        ACTIVE.store(true, Ordering::SeqCst);
-        enable_raw_mode()?;
-        execute!(
-            stdout(),
-            EnterAlternateScreen,
-            EnableMouseCapture,
-            EnableBracketedPaste
-        )?;
+        enter()?;
         let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
         body(
             &mut terminal,

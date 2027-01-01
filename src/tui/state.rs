@@ -4,47 +4,35 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     rc::Rc,
-    sync::mpsc::Sender,
     time::{Duration, Instant},
 };
 
+use anyhow::Result;
 use ratatui::{
     crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind},
-    layout::Rect,
     text::Line,
 };
 
 use crate::{
-    config::{LEAD, Mode, ProviderId},
-    event::{
-        AgentEvent, Decision, EngineEvent, LaneId, LaneStatus, MANDOR, PermissionRequest, ToolKind,
-        UiAction, Usage,
-    },
+    config::ProviderId,
+    event::{AgentEvent, EngineEvent, LaneId, LaneStatus, MAIN, UiAction, Usage},
 };
 
 use super::{
     Boot,
     command::{self, Choice, Command},
     composer::Composer,
-    text::{one_line, reveal},
+    picker::{Kind, Offer, Offers, Pick, Picker},
+    text::one_line,
     theme::Depth,
 };
 
-/// Keys are ignored until a permission prompt has been on screen, untouched, for this long.
-pub const GUARD: Duration = Duration::from_millis(300);
 /// How long the first Ctrl+C stays armed.
 const QUIT_WINDOW: Duration = Duration::from_secs(2);
 /// Finished workers kept around to look back at.
 const MAX_CLOSED: usize = 12;
 const WHEEL: isize = 3;
-/// The smallest window a permission prompt can be read in, and so answered in.
-pub const MIN_ASK: (u16, u16) = (34, 9);
-
-/// Whether a permission prompt fits a window of this size.
-#[must_use]
-pub const fn readable(area: Rect) -> bool {
-    area.width >= MIN_ASK.0 && area.height >= MIN_ASK.1
-}
+const BUSY: &str = "An agent is still working. Press Esc to stop it first.";
 
 /// One block of a transcript. Agent text is stored raw and cleaned when drawn, because an escape
 /// sequence can arrive split over two deltas.
@@ -66,13 +54,12 @@ pub enum Item {
     Error(String),
     /// A worker was sent off.
     Sent {
-        role: String,
-        seat: String,
+        name: String,
         title: String,
     },
     /// A worker came back.
     Back {
-        role: String,
+        name: String,
         status: LaneStatus,
         took: Duration,
         summary: String,
@@ -106,7 +93,7 @@ impl Entry {
 /// What a lane is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// Seated, nothing to do yet.
+    /// Nothing to do yet.
     Idle,
     Working,
     Closed(LaneStatus),
@@ -123,54 +110,36 @@ pub enum Scroll {
 #[derive(Debug)]
 pub struct Lane {
     pub id: LaneId,
-    pub role: String,
-    pub provider: ProviderId,
-    pub model: Option<String>,
+    /// The full name of its model. Empty until the user picked one.
+    pub name: String,
+    /// What it was asked to do.
+    pub title: String,
     pub status: Status,
     pub since: Instant,
     pub took: Option<Duration>,
     pub usage: Usage,
+    /// Tokens in its context, and how many fit when the provider says so.
+    pub context: Option<(u64, Option<u64>)>,
+    /// Tokens per second of its latest step.
+    pub speed: Option<f64>,
     pub entries: Vec<Entry>,
     pub scroll: Scroll,
 }
 
 impl Lane {
-    fn mandor(crew: &[(String, String)], now: Instant) -> Self {
-        let mut lane = Self::new(MANDOR, LEAD.into(), ProviderId::Claude, now);
-        lane.reseat(crew);
-        lane
-    }
-
-    fn new(id: LaneId, role: String, provider: ProviderId, now: Instant) -> Self {
+    fn new(id: LaneId, name: String, now: Instant) -> Self {
         Self {
             id,
-            role,
-            provider,
-            model: None,
+            name,
+            title: String::new(),
             status: Status::Idle,
             since: now,
             took: None,
             usage: Usage::default(),
+            context: None,
+            speed: None,
             entries: Vec::new(),
             scroll: Scroll::Follow,
-        }
-    }
-
-    fn reseat(&mut self, crew: &[(String, String)]) {
-        if let Some((_, spec)) = crew.iter().find(|(role, _)| role == LEAD)
-            && let Some((provider, model)) = parse_spec(spec)
-        {
-            self.provider = provider;
-            self.model = model;
-        }
-    }
-
-    /// Who sits here, as `provider:model`.
-    #[must_use]
-    pub fn seat(&self) -> String {
-        match &self.model {
-            Some(model) => format!("{}:{model}", self.provider),
-            None => self.provider.to_string(),
         }
     }
 
@@ -180,6 +149,10 @@ impl Lane {
     }
 
     fn push(&mut self, item: Item) {
+        // The same notice twice in a row says nothing new.
+        if matches!(item, Item::Notice(_)) && self.entries.last().is_some_and(|e| e.item == item) {
+            return;
+        }
         self.entries.push(Entry::new(item));
     }
 
@@ -204,7 +177,9 @@ impl Lane {
     fn agent(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::Session { .. } => {}
-            AgentEvent::Model { name } => self.model = Some(one_line(&name)),
+            AgentEvent::Context { used, window } => self.context = Some((used, window)),
+            AgentEvent::Speed { tokens_per_second } => self.speed = Some(tokens_per_second),
+            AgentEvent::Model { name } => self.name = one_line(&name),
             AgentEvent::Usage { usage } => self.usage.add(usage),
             AgentEvent::Text { text } => match self.entries.last_mut() {
                 Some(Entry {
@@ -260,40 +235,6 @@ impl Lane {
     }
 }
 
-/// Splits `provider[:model][/effort]`.
-#[must_use]
-pub fn parse_spec(spec: &str) -> Option<(ProviderId, Option<String>)> {
-    let rest = spec.split('/').next().unwrap_or(spec);
-    let (provider, model) = match rest.split_once(':') {
-        Some((provider, model)) => (provider, Some(one_line(model))),
-        None => (rest, None),
-    };
-    Some((provider.parse().ok()?, model))
-}
-
-/// A tool waiting for the user's verdict. Dropping it denies.
-#[derive(Debug)]
-pub struct Ask {
-    pub lane: LaneId,
-    pub role: String,
-    pub title: String,
-    pub detail: String,
-    pub kind: ToolKind,
-    reply: Sender<Decision>,
-    /// Since when the user has been able to read it without touching a key.
-    quiet_since: Option<Instant>,
-    pub scroll: usize,
-}
-
-impl Ask {
-    /// Whether keys count yet.
-    #[must_use]
-    pub fn ready(&self, now: Instant) -> bool {
-        self.quiet_since
-            .is_some_and(|at| now.saturating_duration_since(at) >= GUARD)
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct Turn {
     pub since: Instant,
@@ -305,18 +246,23 @@ pub struct Turn {
 pub struct View {
     pub height: usize,
     pub max_top: usize,
-    pub modal_max: usize,
 }
 
 /// The whole interface.
 #[derive(Debug)]
 pub struct App {
     pub depth: Depth,
-    pub mode: Mode,
     pub project: String,
-    pub crew: Vec<(String, String)>,
+    pub branch: Option<String>,
+    /// The model the user talks to and what there is to choose from.
+    pub offers: Offers,
+    pub picker: Option<Picker>,
+    /// A sign-in the user asked for. Whoever owns the terminal takes it.
+    pub login: Option<(ProviderId, Option<String>)>,
+    /// A model was picked and the engine has not answered yet.
+    switching: bool,
     pub skills: Vec<String>,
-    /// The mandor is always first.
+    /// The one the user talks to is always first.
     pub lanes: Vec<Lane>,
     pub focus: LaneId,
     pub composer: Composer,
@@ -324,7 +270,6 @@ pub struct App {
     popup_closed: bool,
     pub queue: VecDeque<String>,
     pub turn: Option<Turn>,
-    pub asks: VecDeque<Ask>,
     /// An inline error under the transcript, until the next key.
     pub flash: Option<String>,
     pub show_thoughts: bool,
@@ -333,40 +278,76 @@ pub struct App {
     quit_armed: Option<Instant>,
     started: Instant,
     boot_notices: usize,
-    /// Usage of workers that left the board.
-    retired: Usage,
 }
 
 impl App {
     #[must_use]
     pub fn new(boot: Boot, depth: Depth, now: Instant) -> Self {
-        let mut mandor = Lane::mandor(&boot.crew, now);
+        let name = boot.model.as_ref().map(|model| one_line(&model.name));
+        let mut main = Lane::new(MAIN, name.unwrap_or_default(), now);
         for notice in &boot.notices {
-            mandor.push(Item::Notice(notice.clone()));
+            main.push(Item::Notice(notice.clone()));
         }
+        let boot_notices = main.entries.len();
         Self {
             depth,
-            mode: boot.mode,
             project: one_line(&boot.project),
-            crew: boot.crew,
+            branch: boot.branch.as_deref().map(one_line),
+            offers: Offers::new(boot.model),
+            picker: None,
+            login: None,
+            switching: false,
             skills: boot.skills.iter().map(|name| one_line(name)).collect(),
-            lanes: vec![mandor],
-            focus: MANDOR,
+            lanes: vec![main],
+            focus: MAIN,
             composer: Composer::default(),
             picked: 0,
             popup_closed: false,
             queue: VecDeque::new(),
             turn: None,
-            asks: VecDeque::new(),
             flash: None,
             show_thoughts: false,
             quit: false,
             view: Cell::default(),
             quit_armed: None,
             started: now,
-            boot_notices: boot.notices.len(),
-            retired: Usage::default(),
+            boot_notices,
         }
+    }
+
+    /// What to ask the engine first. Without a model the user gets to pick one.
+    pub fn start(&mut self) -> Vec<UiAction> {
+        if self.offers.current.is_some() {
+            return Vec::new();
+        }
+        self.open_picker(Kind::Model)
+    }
+
+    fn open_picker(&mut self, kind: Kind) -> Vec<UiAction> {
+        self.picker = Some(Picker::new(kind));
+        vec![UiAction::ListModels]
+    }
+
+    fn sign_in(&mut self, provider: ProviderId, method: Option<String>) {
+        if self.turn.is_some() {
+            self.flash = Some(BUSY.into());
+        } else {
+            self.login = Some((provider, method));
+        }
+    }
+
+    /// The user is back from signing in.
+    pub fn signed_in(&mut self, provider: ProviderId, result: Result<()>) -> Vec<UiAction> {
+        if let Err(error) = result {
+            self.focus = MAIN;
+            self.follow();
+            self.main_mut().push(Item::Error(format!("{error:#}")));
+        }
+        self.offers.forget(provider);
+        if self.picker.is_none() && self.offers.current.is_none() {
+            return self.open_picker(Kind::Model);
+        }
+        vec![UiAction::ListModels]
     }
 
     /// Time since start, which turns the spinner.
@@ -378,16 +359,18 @@ impl App {
     /// Nothing has happened yet, so the welcome screen is still up.
     #[must_use]
     pub fn is_fresh(&self) -> bool {
-        self.turn.is_none() && self.mandor().entries.len() == self.boot_notices
+        self.turn.is_none() && self.main().entries.len() == self.boot_notices
     }
 
     /// How long until the next frame is due, or `None` when nothing moves.
     #[must_use]
-    pub fn frame_interval(&self, now: Instant) -> Option<Duration> {
+    pub fn frame_interval(&self) -> Option<Duration> {
         let ms = Duration::from_millis;
-        if let Some(ask) = self.asks.front() {
-            Some(ms(if ask.ready(now) { 250 } else { 50 }))
-        } else if self.turn.is_some() || self.lanes.iter().any(|l| l.status == Status::Working) {
+        let loading = |picker: &Picker| picker.is_loading(&self.offers);
+        if self.picker.as_ref().is_some_and(loading) {
+            return Some(ms(90));
+        }
+        if self.turn.is_some() || self.lanes.iter().any(|l| l.status == Status::Working) {
             Some(ms(90))
         } else {
             self.quit_armed.map(|_| ms(250))
@@ -395,11 +378,11 @@ impl App {
     }
 
     #[must_use]
-    pub fn mandor(&self) -> &Lane {
+    pub fn main(&self) -> &Lane {
         &self.lanes[0]
     }
 
-    fn mandor_mut(&mut self) -> &mut Lane {
+    fn main_mut(&mut self) -> &mut Lane {
         &mut self.lanes[0]
     }
 
@@ -411,10 +394,10 @@ impl App {
     /// The lane in the left pane.
     #[must_use]
     pub fn focused(&self) -> &Lane {
-        self.lane(self.focus).unwrap_or(self.mandor())
+        self.lane(self.focus).unwrap_or(self.main())
     }
 
-    /// Lanes in board order: the mandor, whoever works, then the latest to finish.
+    /// Lanes in the order of the list: the main one, whoever works, then the latest to finish.
     #[must_use]
     pub fn board(&self) -> Vec<&Lane> {
         let mut rest: Vec<_> = self.lanes.iter().skip(1).collect();
@@ -422,17 +405,7 @@ impl App {
             Status::Closed(_) => (1, u32::MAX - lane.id),
             _ => (0, lane.id),
         });
-        std::iter::once(self.mandor()).chain(rest).collect()
-    }
-
-    /// Tokens and cost over every lane of this session.
-    #[must_use]
-    pub fn usage(&self) -> Usage {
-        let mut total = self.retired;
-        for lane in &self.lanes {
-            total.add(lane.usage);
-        }
-        total
+        std::iter::once(self.main()).chain(rest).collect()
     }
 
     #[must_use]
@@ -447,19 +420,11 @@ impl App {
         if self.popup_closed {
             return Vec::new();
         }
-        command::complete(self.composer.text(), &self.skills, &self.crew)
+        command::complete(self.composer.text(), &self.skills)
     }
 
-    /// Tells the app a frame is on screen. A permission prompt only starts accepting keys after
-    /// it was really shown, and stops when the window got too small to read it.
-    pub fn presented(&mut self, area: Rect, now: Instant) {
-        if let Some(ask) = self.asks.front_mut() {
-            if readable(area) {
-                ask.quiet_since.get_or_insert(now);
-            } else {
-                ask.quiet_since = None;
-            }
-        }
+    /// Tells the app a frame is on screen.
+    pub fn presented(&mut self, now: Instant) {
         if !self.is_quit_armed(now) {
             self.quit_armed = None;
         }
@@ -474,13 +439,31 @@ impl App {
                 }
             }
             EngineEvent::TurnFinished { error } => return self.finish(error, now),
-            EngineEvent::LaneOpened {
-                lane,
-                role,
+            EngineEvent::ModelChanged { model } => {
+                let lane = self.main_mut();
+                lane.name = one_line(&model.name);
+                // What the last model said about itself no longer holds.
+                (lane.context, lane.speed) = (None, None);
+                self.offers.current = Some(model);
+                self.switching = false;
+            }
+            EngineEvent::Models {
                 provider,
-                model,
-                title,
-            } => self.open(lane, &role, provider, model.as_deref(), &title, now),
+                models,
+                problem,
+            } => {
+                self.offers.answer(Offer {
+                    provider,
+                    models,
+                    problem,
+                });
+                if let Some(picker) = &mut self.picker {
+                    picker.settle(&self.offers);
+                }
+            }
+            EngineEvent::LaneOpened {
+                lane, name, title, ..
+            } => self.open(lane, &name, &title, now),
             EngineEvent::Lane { lane, agent } => {
                 if let Some(lane) = self.lanes.iter_mut().find(|l| l.id == lane) {
                     lane.agent(agent);
@@ -491,17 +474,10 @@ impl App {
                 status,
                 summary,
             } => self.close(lane, status, summary, now),
-            EngineEvent::Permission {
-                lane,
-                request,
-                reply,
-            } => self.ask(lane, &request, reply),
-            EngineEvent::ModeChanged { mode } => self.mode = mode,
-            EngineEvent::CrewChanged { crew } => {
-                self.mandor_mut().reseat(&crew);
-                self.crew = crew;
+            EngineEvent::Notice { text } => {
+                self.switching = false;
+                self.main_mut().push(Item::Notice(text));
             }
-            EngineEvent::Notice { text } => self.mandor_mut().push(Item::Notice(text)),
         }
         Vec::new()
     }
@@ -511,7 +487,7 @@ impl App {
             since: now,
             cancelling: false,
         });
-        self.mandor_mut().start(now);
+        self.main_mut().start(now);
     }
 
     fn finish(&mut self, error: Option<String>, now: Instant) -> Vec<UiAction> {
@@ -523,7 +499,7 @@ impl App {
             (Some(_), false) => LaneStatus::Failed,
             (None, false) => LaneStatus::Done,
         };
-        let lane = self.mandor_mut();
+        let lane = self.main_mut();
         lane.stop(Status::Closed(status), now);
         if cancelled {
             lane.push(Item::Notice("Stopped.".into()));
@@ -534,13 +510,6 @@ impl App {
         if clean && let Some(turn) = turn {
             lane.push(Item::TurnEnd(now.saturating_duration_since(turn.since)));
         }
-        let working: Vec<LaneId> = self
-            .lanes
-            .iter()
-            .filter(|lane| lane.status == Status::Working)
-            .map(|lane| lane.id)
-            .collect();
-        self.asks.retain(|ask| working.contains(&ask.lane));
         if clean {
             return match self.queue.pop_front() {
                 Some(next) => vec![self.send(next, now)],
@@ -558,56 +527,46 @@ impl App {
         Vec::new()
     }
 
-    fn open(
-        &mut self,
-        id: LaneId,
-        role: &str,
-        provider: ProviderId,
-        model: Option<&str>,
-        title: &str,
-        now: Instant,
-    ) {
-        let (role, title, model) = (one_line(role), one_line(title), model.map(one_line));
+    fn open(&mut self, id: LaneId, name: &str, title: &str, now: Instant) {
+        let (name, title) = (one_line(name), one_line(title));
         let at = match self.lanes.iter().position(|lane| lane.id == id) {
             Some(at) => at,
             None => {
-                self.lanes.push(Lane::new(id, role, provider, now));
+                self.lanes.push(Lane::new(id, String::new(), now));
                 self.lanes.len() - 1
             }
         };
         let lane = &mut self.lanes[at];
-        lane.provider = provider;
-        lane.model = model.or(lane.model.take());
+        lane.name.clone_from(&name);
+        lane.title.clone_from(&title);
         lane.start(now);
-        if id != MANDOR {
+        if id != MAIN {
             lane.push(Item::User(title.clone()));
-            let (role, seat) = (lane.role.clone(), lane.seat());
-            self.mandor_mut().push(Item::Sent { role, seat, title });
+            self.main_mut().push(Item::Sent { name, title });
         }
     }
 
     fn close(&mut self, id: LaneId, status: LaneStatus, summary: String, now: Instant) {
-        self.asks.retain(|ask| ask.lane != id);
         let Some(lane) = self.lanes.iter_mut().find(|lane| lane.id == id) else {
             return;
         };
         lane.stop(Status::Closed(status), now);
-        if id == MANDOR {
+        if id == MAIN {
             return;
         }
         let item = Item::Back {
-            role: lane.role.clone(),
+            name: lane.name.clone(),
             status,
             took: lane.elapsed(now),
             summary,
         };
-        self.mandor_mut().push(item);
+        self.main_mut().push(item);
         self.retire();
     }
 
     /// Lets go of the oldest finished workers, except the one being looked at.
     fn retire(&mut self) {
-        let closed = |lane: &Lane| matches!(lane.status, Status::Closed(_)) && lane.id != MANDOR;
+        let closed = |lane: &Lane| matches!(lane.status, Status::Closed(_)) && lane.id != MAIN;
         let extra = self.lanes.iter().filter(|lane| closed(lane)).count();
         if extra > MAX_CLOSED
             && let Some(at) = self
@@ -615,22 +574,8 @@ impl App {
                 .iter()
                 .position(|lane| closed(lane) && lane.id != self.focus)
         {
-            self.retired.add(self.lanes.remove(at).usage);
+            self.lanes.remove(at);
         }
-    }
-
-    fn ask(&mut self, lane: LaneId, request: &PermissionRequest, reply: Sender<Decision>) {
-        let from = self.lane(lane);
-        self.asks.push_back(Ask {
-            lane,
-            role: from.map_or_else(|| format!("lane {lane}"), |lane| lane.role.clone()),
-            title: reveal(&request.title),
-            detail: reveal(&request.detail),
-            kind: request.kind,
-            reply,
-            quiet_since: None,
-            scroll: 0,
-        });
     }
 
     /// Applies terminal input. `None` means nothing changed and no frame is needed.
@@ -638,9 +583,9 @@ impl App {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => Some(self.on_key(*key, now)),
             Event::Paste(text) => {
-                if self.asks.is_empty() {
-                    self.composer.insert(text);
-                    self.edited();
+                match &mut self.picker {
+                    Some(picker) => picker.type_in(text),
+                    None => self.type_in(text),
                 }
                 Some(Vec::new())
             }
@@ -650,7 +595,10 @@ impl App {
                     MouseEventKind::ScrollDown => WHEEL,
                     _ => return None,
                 };
-                self.scroll(delta);
+                match &mut self.picker {
+                    Some(picker) => picker.step(&self.offers, delta.signum()),
+                    None => self.scroll(delta),
+                }
                 Some(Vec::new())
             }
             Event::Resize(..) => Some(Vec::new()),
@@ -666,18 +614,16 @@ impl App {
             return self.interrupt(now);
         }
         self.quit_armed = None;
-        if !self.asks.is_empty() {
-            self.answer(key, now);
-            return Vec::new();
-        }
         self.flash = None;
+        if self.picker.is_some() {
+            return self.pick(key, ctrl, alt);
+        }
         match key.code {
             KeyCode::Char('j') if ctrl => self.type_in("\n"),
             KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.type_in("\n");
             }
             KeyCode::Enter => return self.enter(now),
-            KeyCode::BackTab => return vec![UiAction::SetMode(self.mode.cycle())],
             KeyCode::Tab if !self.popup().is_empty() => self.accept(),
             KeyCode::Tab if self.composer.is_empty() => self.next_lane(),
             KeyCode::Char('o') if ctrl => self.next_lane(),
@@ -705,6 +651,41 @@ impl App {
                 self.composer.set(&last);
             }
             _ => self.edit(key, ctrl, alt),
+        }
+        Vec::new()
+    }
+
+    /// A key while a list is open.
+    fn pick(&mut self, key: KeyEvent, ctrl: bool, alt: bool) -> Vec<UiAction> {
+        let Some(picker) = &mut self.picker else {
+            return Vec::new();
+        };
+        match key.code {
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Up => picker.step(&self.offers, -1),
+            KeyCode::Down | KeyCode::Tab => picker.step(&self.offers, 1),
+            KeyCode::PageUp => picker.step(&self.offers, -8),
+            KeyCode::PageDown => picker.step(&self.offers, 8),
+            KeyCode::Backspace if ctrl || alt => picker.clear(),
+            KeyCode::Backspace => picker.backspace(),
+            KeyCode::Char('u' | 'w') if ctrl => picker.clear(),
+            KeyCode::Char(c) if ctrl == alt => picker.type_in(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Enter => match picker.selection(&self.offers) {
+                Some(Pick::Model(provider, id)) => {
+                    self.picker = None;
+                    self.switching = true;
+                    return vec![UiAction::SetModel(format!("{provider}:{id}"))];
+                }
+                Some(Pick::Login(provider)) => {
+                    // The list of models is where the user wants to go back to.
+                    if picker.kind == Kind::Login {
+                        self.picker = None;
+                    }
+                    self.sign_in(provider, None);
+                }
+                None => {}
+            },
+            _ => {}
         }
         Vec::new()
     }
@@ -750,8 +731,7 @@ impl App {
 
     /// Ctrl+C: stop what runs, otherwise quit on the second press.
     fn interrupt(&mut self, now: Instant) -> Vec<UiAction> {
-        let stoppable = self.turn.is_some_and(|turn| !turn.cancelling);
-        if stoppable || !self.asks.is_empty() {
+        if self.turn.is_some_and(|turn| !turn.cancelling) {
             return self.cancel();
         }
         if self.is_quit_armed(now) {
@@ -763,9 +743,6 @@ impl App {
     }
 
     fn cancel(&mut self) -> Vec<UiAction> {
-        while let Some(ask) = self.asks.pop_front() {
-            let _ = ask.reply.send(Decision::Deny);
-        }
         if let Some(turn) = &mut self.turn {
             turn.cancelling = true;
         }
@@ -775,48 +752,12 @@ impl App {
     fn escape(&mut self) -> Vec<UiAction> {
         if !self.popup().is_empty() {
             self.popup_closed = true;
-        } else if self.focus != MANDOR {
-            self.focus = MANDOR;
+        } else if self.focus != MAIN {
+            self.focus = MAIN;
         } else if self.turn.is_some_and(|turn| !turn.cancelling) {
             return self.cancel();
         }
         Vec::new()
-    }
-
-    /// A key while a permission prompt is up. Only three keys decide, and only once the prompt has
-    /// been readable for a moment. Anything typed before that restarts the wait.
-    fn answer(&mut self, key: KeyEvent, now: Instant) {
-        let max = self.view.get().modal_max;
-        let Some(ask) = self.asks.front_mut() else {
-            return;
-        };
-        if !ask.ready(now) {
-            if ask.quiet_since.is_some() {
-                ask.quiet_since = Some(now);
-            }
-            return;
-        }
-        let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
-        let top = ask.scroll.min(max);
-        let decision = match key.code {
-            KeyCode::Esc => Decision::Deny,
-            KeyCode::Char('y' | 'Y') if plain => Decision::Once,
-            KeyCode::Char('a' | 'A') if plain => Decision::Session,
-            KeyCode::Char('n' | 'N') if plain => Decision::Deny,
-            other => {
-                ask.scroll = match other {
-                    KeyCode::Up => top.saturating_sub(1),
-                    KeyCode::Down => (top + 1).min(max),
-                    KeyCode::PageUp => top.saturating_sub(8),
-                    KeyCode::PageDown => (top + 8).min(max),
-                    _ => top,
-                };
-                return;
-            }
-        };
-        if let Some(ask) = self.asks.pop_front() {
-            let _ = ask.reply.send(decision);
-        }
     }
 
     /// Enter: pick a completion, or submit.
@@ -851,8 +792,11 @@ impl App {
         let action = if command::is_command(&text) {
             match command::parse(&text, &self.skills) {
                 Ok(Command::Act(UiAction::Undo | UiAction::NewSession)) if self.turn.is_some() => {
-                    self.flash =
-                        Some("The crew is still working. Press Esc to stop it first.".into());
+                    self.flash = Some(BUSY.into());
+                    return Vec::new();
+                }
+                Ok(Command::Login(_)) if self.turn.is_some() => {
+                    self.flash = Some(BUSY.into());
                     return Vec::new();
                 }
                 Ok(command) => command,
@@ -864,13 +808,23 @@ impl App {
         } else {
             Command::Act(UiAction::Prompt(text.clone()))
         };
+        // The text stays where it is until there is somebody to send it to.
+        if matches!(action, Command::Act(UiAction::Prompt(_))) && self.offers.current.is_none() {
+            if self.switching {
+                self.flash = Some("One moment, the model is being set.".into());
+                return Vec::new();
+            }
+            return self.open_picker(Kind::Model);
+        }
         self.composer.take();
         self.composer.remember(&text);
         self.edited();
-        self.focus = MANDOR;
+        self.focus = MAIN;
         self.follow();
         match action {
-            Command::Help => self.mandor_mut().push(Item::Notice(command::help())),
+            Command::Pick(kind) => return self.open_picker(kind),
+            Command::Login((provider, method)) => self.sign_in(provider, method),
+            Command::Help => self.main_mut().push(Item::Notice(command::help())),
             Command::Act(UiAction::Prompt(text)) if self.turn.is_some() => {
                 self.queue.push_back(text);
             }
@@ -879,6 +833,7 @@ impl App {
                 match action {
                     UiAction::Quit => self.quit = true,
                     UiAction::NewSession => self.reset(now),
+                    UiAction::SetModel(_) => self.switching = true,
                     _ => {}
                 }
                 return vec![action];
@@ -889,13 +844,13 @@ impl App {
 
     fn send(&mut self, text: String, now: Instant) -> UiAction {
         self.begin(now);
-        self.mandor_mut().push(Item::User(text.clone()));
+        self.main_mut().push(Item::User(text.clone()));
         UiAction::Prompt(text)
     }
 
     fn reset(&mut self, now: Instant) {
-        self.lanes = vec![Lane::mandor(&self.crew, now)];
-        self.retired = Usage::default();
+        let name = self.main().name.clone();
+        self.lanes = vec![Lane::new(MAIN, name, now)];
         self.boot_notices = 0;
     }
 
@@ -920,10 +875,6 @@ impl App {
 
     fn scroll(&mut self, delta: isize) {
         let view = self.view.get();
-        if let Some(ask) = self.asks.front_mut() {
-            ask.scroll = ask.scroll.saturating_add_signed(delta).min(view.modal_max);
-            return;
-        }
         let lane = self.focused_mut();
         let top = match lane.scroll {
             Scroll::Follow => view.max_top,
@@ -940,8 +891,6 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc::{Receiver, channel};
-
     use ratatui::crossterm::event::{MouseButton, MouseEvent};
 
     use super::*;
@@ -957,40 +906,20 @@ mod tests {
         vec![UiAction::Prompt(text.into())]
     }
 
-    fn request(app: &mut App, lane: LaneId, now: Instant) -> Receiver<Decision> {
-        let (reply, answer) = channel();
-        let request = PermissionRequest {
-            title: "Bash".into(),
-            detail: "ls\x1b[2K".into(),
-            kind: ToolKind::Execute,
-        };
-        app.on_event(
-            EngineEvent::Permission {
-                lane,
-                request,
-                reply,
-            },
-            now,
-        );
-        answer
-    }
-
-    const SCREEN: Rect = Rect::new(0, 0, 80, 24);
-
     #[test]
     fn a_prompt_starts_a_turn() {
         let (mut app, now) = app();
         assert!(app.is_fresh());
-        assert_eq!(send(&mut app, "  gas pol  ", now), prompt("  gas pol"));
+        assert_eq!(send(&mut app, "  fix it  ", now), prompt("  fix it"));
         assert!(app.composer.is_empty() && !app.is_fresh());
-        assert_eq!(app.mandor().status, Status::Working);
+        assert_eq!(app.main().status, Status::Working);
         app.on_event(EngineEvent::TurnStarted, now + secs(1));
         assert_eq!(app.turn.unwrap().since, now);
         assert!(app.on_event(finish(None), now + secs(3)).is_empty());
         assert!(app.turn.is_none());
-        let entries = &app.mandor().entries;
+        let entries = &app.main().entries;
         assert_eq!(entries.last().unwrap().item, Item::TurnEnd(secs(3)));
-        assert_eq!(app.mandor().elapsed(now + secs(99)), secs(3));
+        assert_eq!(app.main().elapsed(now + secs(99)), secs(3));
         assert!(send(&mut app, "   ", now).is_empty());
     }
 
@@ -999,6 +928,19 @@ mod tests {
         let (mut app, now) = app();
         app.on_event(EngineEvent::TurnStarted, now);
         assert!(app.turn.is_some());
+    }
+
+    #[test]
+    fn a_repeated_notice_shows_once() {
+        let (_, now) = app();
+        let notices = ["same", "same", "other", "same"].map(String::from).to_vec();
+        let mut app = App::new(Boot { notices, ..boot() }, Depth::True, now);
+        assert!(app.is_fresh());
+        assert_eq!(app.main().entries.len(), 3);
+        for _ in 0..2 {
+            app.on_event(EngineEvent::Notice { text: "new".into() }, now);
+        }
+        assert_eq!(app.main().entries.len(), 4);
     }
 
     #[test]
@@ -1032,118 +974,12 @@ mod tests {
             assert!(app.on_event(finish(error), now).is_empty());
             assert_eq!(app.composer.text(), "two\ndraft");
             assert!(app.queue.is_empty());
-            let last = &app.mandor().entries.last().unwrap().item;
+            let last = &app.main().entries.last().unwrap().item;
             match error {
                 None => assert_eq!(*last, Item::Notice("Stopped.".into())),
                 Some(text) => assert_eq!(*last, Item::Error(text.into())),
             }
         }
-    }
-
-    #[test]
-    fn early_keys_cannot_answer_a_permission() {
-        let (mut app, now) = app();
-        open(&mut app, 1, "tukang", now);
-        let answer = request(&mut app, 1, now);
-        // Not on screen yet, no matter how long it took.
-        press(&mut app, KeyCode::Char('y'), now + secs(5));
-        app.presented(SCREEN, now + secs(5));
-        let shown = now + secs(5);
-        press(&mut app, KeyCode::Char('y'), shown + ms(100));
-        // Typing restarts the wait.
-        press(&mut app, KeyCode::Char('a'), shown + ms(350));
-        press(&mut app, KeyCode::Esc, shown + ms(600));
-        assert!(answer.try_recv().is_err());
-        // These never decide.
-        for code in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Tab] {
-            press(&mut app, code, shown + secs(1));
-        }
-        key(
-            &mut app,
-            KeyCode::Char('y'),
-            KeyModifiers::CONTROL,
-            shown + secs(1),
-        );
-        assert!(answer.try_recv().is_err());
-        press(&mut app, KeyCode::Char('y'), shown + secs(1));
-        assert_eq!(answer.try_recv(), Ok(Decision::Once));
-        assert!(app.composer.is_empty());
-    }
-
-    #[test]
-    fn permissions_queue_and_each_has_its_own_wait() {
-        let (mut app, now) = app();
-        open(&mut app, 1, "tukang", now);
-        let answers = [1, 9, 0, 0].map(|lane| request(&mut app, lane, now));
-        assert_eq!(app.asks[0].role, "tukang");
-        assert_eq!(app.asks[1].role, "lane 9");
-        assert_eq!(app.asks[0].detail, "ls<U+001B>[2K");
-        let mut at = now;
-        for (code, want) in [
-            (KeyCode::Char('a'), Decision::Session),
-            (KeyCode::Char('n'), Decision::Deny),
-            (KeyCode::Esc, Decision::Deny),
-            (KeyCode::Char('Y'), Decision::Once),
-        ] {
-            app.presented(SCREEN, at);
-            let left = app.asks.len();
-            press(&mut app, code, at + secs(1));
-            // A double press does not reach the next one.
-            press(&mut app, code, at + secs(1));
-            assert_eq!(app.asks.len(), left - 1);
-            assert_eq!(answers[4 - left].try_recv(), Ok(want));
-            at += secs(1);
-        }
-    }
-
-    #[test]
-    fn an_unreadable_prompt_cannot_be_answered() {
-        let (mut app, now) = app();
-        let answer = request(&mut app, 0, now);
-        app.presented(SCREEN, now);
-        app.presented(Rect::new(0, 0, 20, 5), now + secs(1));
-        press(&mut app, KeyCode::Char('y'), now + secs(2));
-        assert!(answer.try_recv().is_err());
-        assert_eq!(ctrl(&mut app, 'c', now + secs(2)), [UiAction::Cancel]);
-        assert_eq!(answer.try_recv(), Ok(Decision::Deny));
-    }
-
-    #[test]
-    fn prompts_of_a_finished_lane_disappear() {
-        let (mut app, now) = app();
-        send(&mut app, "go", now);
-        open(&mut app, 1, "tukang", now);
-        open(&mut app, 2, "pengawas", now);
-        let answers = [0, 1, 2].map(|lane| request(&mut app, lane, now));
-        close(&mut app, 1, LaneStatus::Failed, now);
-        app.on_event(finish(None), now);
-        assert_eq!(app.asks.len(), 1);
-        assert_eq!(app.asks[0].lane, 2);
-        assert!(answers[0].recv().is_err() && answers[1].recv().is_err());
-    }
-
-    #[test]
-    fn long_permissions_scroll() {
-        let (mut app, now) = app();
-        let _answer = request(&mut app, 0, now);
-        app.presented(SCREEN, now);
-        app.view.set(View {
-            modal_max: 10,
-            ..View::default()
-        });
-        let later = now + secs(1);
-        for (code, want) in [
-            (KeyCode::PageDown, 8),
-            (KeyCode::Down, 9),
-            (KeyCode::PageDown, 10),
-            (KeyCode::Up, 9),
-            (KeyCode::PageUp, 1),
-        ] {
-            press(&mut app, code, later);
-            assert_eq!(app.asks[0].scroll, want);
-        }
-        wheel(&mut app, MouseEventKind::ScrollDown, later);
-        assert_eq!(app.asks[0].scroll, 4);
     }
 
     #[test]
@@ -1157,22 +993,10 @@ mod tests {
         press(&mut app, KeyCode::Char('x'), now);
         assert!(ctrl(&mut app, 'c', now).is_empty());
         assert!(ctrl(&mut app, 'c', now + secs(5)).is_empty());
-        app.presented(SCREEN, now + secs(6));
+        app.presented(now + secs(6));
         assert!(app.is_quit_armed(now + secs(6)));
         assert_eq!(ctrl(&mut app, 'c', now + secs(6)), [UiAction::Quit]);
         assert!(app.quit);
-    }
-
-    #[test]
-    fn modes_change_only_when_the_engine_says_so() {
-        let (mut app, now) = app();
-        assert_eq!(
-            press(&mut app, KeyCode::BackTab, now),
-            [UiAction::SetMode(Mode::Edits)]
-        );
-        assert_eq!(app.mode, Mode::Ask);
-        app.on_event(EngineEvent::ModeChanged { mode: Mode::Yolo }, now);
-        assert_eq!(app.mode, Mode::Yolo);
     }
 
     #[test]
@@ -1180,7 +1004,7 @@ mod tests {
         let (mut app, now) = app();
         assert!(send(&mut app, "/help", now).is_empty());
         assert!(
-            matches!(&app.mandor().entries.last().unwrap().item, Item::Notice(t) if t.contains("/undo"))
+            matches!(&app.main().entries.last().unwrap().item, Item::Notice(t) if t.contains("/undo"))
         );
         assert_eq!(send(&mut app, "/mcp", now), [UiAction::Show("mcp".into())]);
         assert!(send(&mut app, "/wat", now).is_empty());
@@ -1197,11 +1021,168 @@ mod tests {
         assert!(app.quit);
     }
 
+    /// Starts without a model, like the very first time.
+    fn first_start() -> (App, Instant) {
+        let now = Instant::now();
+        let mut app = App::new(
+            Boot {
+                model: None,
+                ..boot()
+            },
+            Depth::True,
+            now,
+        );
+        assert_eq!(app.start(), [UiAction::ListModels]);
+        (app, now)
+    }
+
+    #[test]
+    fn the_first_start_asks_for_a_model() {
+        let (mut app, now) = app();
+        assert!(app.start().is_empty() && app.picker.is_none());
+
+        let (mut app, _) = first_start();
+        assert!(app.picker.is_some());
+        press(&mut app, KeyCode::Esc, now);
+        assert!(app.picker.is_none());
+        // A prompt nobody can take stays in the editor.
+        assert_eq!(send(&mut app, "fix it", now), [UiAction::ListModels]);
+        assert_eq!(app.composer.text(), "fix it");
+        offer(&mut app, ProviderId::Claude, now);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter, now),
+            [UiAction::SetModel("claude:claude-opus-5-6".into())]
+        );
+        // Nothing changes before the engine says so.
+        assert_eq!(app.main().name, "");
+        assert!(press(&mut app, KeyCode::Enter, now).is_empty());
+        assert!(app.flash.as_deref().unwrap().contains("being set"));
+        let model = model(ProviderId::Claude, "claude-opus-5-6", "Claude Opus 5.6");
+        app.on_event(EngineEvent::ModelChanged { model }, now);
+        assert_eq!(app.main().name, "Claude Opus 5.6");
+        assert_eq!(press(&mut app, KeyCode::Enter, now), prompt("fix it"));
+    }
+
+    #[test]
+    fn a_model_that_cannot_be_set_can_be_picked_again() {
+        let (mut app, now) = first_start();
+        press(&mut app, KeyCode::Esc, now);
+        assert_eq!(
+            send(&mut app, "/model nope", now),
+            [UiAction::SetModel("nope".into())]
+        );
+        let text = "no model fits".into();
+        app.on_event(EngineEvent::Notice { text }, now);
+        assert_eq!(send(&mut app, "go", now), [UiAction::ListModels]);
+    }
+
+    #[test]
+    fn a_list_takes_the_keys() {
+        let (mut app, now) = app();
+        assert_eq!(send(&mut app, "/model", now), [UiAction::ListModels]);
+        for provider in [ProviderId::Codex, ProviderId::Claude] {
+            offer(&mut app, provider, now);
+        }
+        let typed = |app: &App| app.picker.as_ref().unwrap().filter.clone();
+        type_text(&mut app, "son x", now);
+        press(&mut app, KeyCode::Backspace, now);
+        app.on_input(&Event::Paste("a\nb\x1b[2J".into()), now);
+        assert_eq!(typed(&app), "son a b");
+        ctrl(&mut app, 'u', now);
+        key(&mut app, KeyCode::Char('x'), KeyModifiers::ALT, now);
+        assert_eq!(typed(&app), "");
+        assert!(press(&mut app, KeyCode::Enter, now).len() == 1);
+
+        send(&mut app, "/model", now);
+        for (code, want) in [
+            (KeyCode::Down, "claude:claude-sonnet-5-6"),
+            (KeyCode::Tab, "codex:gpt-6.2-sol"),
+            (KeyCode::Tab, "claude:claude-opus-5-6"),
+            (KeyCode::Up, "codex:gpt-6.2-sol"),
+            (KeyCode::PageUp, "claude:claude-opus-5-6"),
+            (KeyCode::PageDown, "codex:gpt-6.2-sol"),
+            (KeyCode::F(1), "codex:gpt-6.2-sol"),
+        ] {
+            press(&mut app, code, now);
+            let pick = app.picker.as_ref().unwrap().selection(&app.offers);
+            let Some(Pick::Model(provider, id)) = pick else {
+                panic!("no model is selected")
+            };
+            assert_eq!(format!("{provider}:{id}"), want);
+        }
+        wheel(&mut app, MouseEventKind::ScrollUp, now);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter, now),
+            [UiAction::SetModel("claude:claude-sonnet-5-6".into())]
+        );
+        assert!(app.picker.is_none() && app.composer.is_empty());
+        // Ctrl+C still gets the user out.
+        send(&mut app, "/model", now);
+        ctrl(&mut app, 'c', now);
+        assert_eq!(ctrl(&mut app, 'c', now), [UiAction::Quit]);
+    }
+
+    #[test]
+    fn signing_in_goes_through_the_owner_of_the_terminal() {
+        let (mut app, now) = app();
+        send(&mut app, "/login kiro device", now);
+        let login = app.login.take().unwrap();
+        assert_eq!(login, (ProviderId::Kiro, Some("device".into())));
+        let error = Err(anyhow::anyhow!("no browser\x1b[2J"));
+        assert_eq!(
+            app.signed_in(ProviderId::Kiro, error),
+            [UiAction::ListModels]
+        );
+        assert!(screen(&app, 80, 24, now).contains("✗ no browser"));
+        assert!(app.picker.is_none());
+
+        assert_eq!(send(&mut app, "/login", now), [UiAction::ListModels]);
+        press(&mut app, KeyCode::Down, now);
+        press(&mut app, KeyCode::Enter, now);
+        assert_eq!(app.login.take(), Some((ProviderId::Antigravity, None)));
+        assert!(app.picker.is_none());
+
+        // Never under a running turn.
+        send(&mut app, "go", now);
+        send(&mut app, "/login kiro", now);
+        assert!(app.login.is_none());
+        assert!(app.flash.as_deref().unwrap().contains("still working"));
+        assert_eq!(app.composer.text(), "/login kiro");
+        app.composer.take();
+        send(&mut app, "/login", now);
+        press(&mut app, KeyCode::Enter, now);
+        assert!(app.login.is_none() && app.flash.is_some());
+    }
+
+    #[test]
+    fn a_signed_out_provider_signs_in_from_the_list_of_models() {
+        let (mut app, now) = first_start();
+        let out = EngineEvent::Models {
+            provider: ProviderId::Kiro,
+            models: Vec::new(),
+            problem: Some("Not signed in".into()),
+        };
+        app.on_event(out, now);
+        press(&mut app, KeyCode::Enter, now);
+        assert_eq!(app.login.take(), Some((ProviderId::Kiro, None)));
+        assert!(app.picker.is_some());
+        assert_eq!(
+            app.signed_in(ProviderId::Kiro, Ok(())),
+            [UiAction::ListModels]
+        );
+        let text = screen(&app, 80, 24, now);
+        assert!(!text.contains("Not signed in"), "{text}");
+        // Without a list, signing in leads to one as long as there is no model.
+        press(&mut app, KeyCode::Esc, now);
+        app.signed_in(ProviderId::Kiro, Ok(()));
+        assert!(app.picker.is_some());
+    }
+
     #[test]
     fn a_new_session_forgets_everything() {
         let (mut app, now) = app();
         send(&mut app, "go", now);
-        open(&mut app, 1, "tukang", now);
+        open(&mut app, 1, "Gemini 4 Neon", now);
         agent(
             &mut app,
             1,
@@ -1214,10 +1195,9 @@ mod tests {
             now,
         );
         app.on_event(finish(None), now);
-        assert_eq!(app.usage().input_tokens, 5);
         assert_eq!(send(&mut app, "/new", now), [UiAction::NewSession]);
         assert!(app.is_fresh());
-        assert_eq!((app.lanes.len(), app.usage().input_tokens), (1, 0));
+        assert_eq!((app.lanes.len(), app.main().usage), (1, Usage::default()));
         // Stragglers of the old session are ignored.
         agent(&mut app, 1, AgentEvent::Text { text: "x".into() }, now);
         close(&mut app, 1, LaneStatus::Done, now);
@@ -1225,32 +1205,32 @@ mod tests {
     }
 
     #[test]
-    fn lanes_report_into_the_mandor_transcript() {
+    fn workers_report_into_the_main_transcript() {
         let (mut app, now) = app();
-        open(&mut app, 1, "tukang", now);
-        open(&mut app, 0, "mandor", now);
-        assert_eq!(app.mandor().model.as_deref(), Some("m1"));
+        open(&mut app, 1, "Gemini 4 Neon", now);
+        open(&mut app, 0, "Claude Opus 5", now);
+        assert_eq!(app.main().name, "Claude Opus 5");
         close(&mut app, 1, LaneStatus::Done, now + secs(2));
         close(&mut app, 0, LaneStatus::Done, now + secs(2));
-        let items: Vec<_> = app.mandor().entries.iter().map(|e| &e.item).collect();
-        assert!(matches!(items[1], Item::Sent { role, .. } if role == "tukang"));
+        let items: Vec<_> = app.main().entries.iter().map(|e| &e.item).collect();
+        assert!(matches!(items[1], Item::Sent { name, .. } if name == "Gemini 4 Neon"));
         assert!(matches!(items[2], Item::Back { took, .. } if *took == secs(2)));
         assert_eq!(items.len(), 3);
         // The same worker gets a second job.
-        open(&mut app, 1, "tukang", now + secs(9));
+        open(&mut app, 1, "Gemini 4 Neon", now + secs(9));
         assert_eq!(app.lanes.len(), 2);
         assert_eq!(app.lane(1).unwrap().elapsed(now + secs(10)), secs(1));
         assert!(matches!(
-            app.mandor().entries.last().unwrap().item,
+            app.main().entries.last().unwrap().item,
             Item::Sent { .. }
         ));
     }
 
     #[test]
-    fn old_workers_retire_but_their_tokens_stay() {
+    fn old_workers_retire() {
         let (mut app, now) = app();
         for id in 1..=20 {
-            open(&mut app, id, "tukang", now);
+            open(&mut app, id, "Gemini 4 Neon", now);
             agent(
                 &mut app,
                 id,
@@ -1269,16 +1249,15 @@ mod tests {
         }
         assert_eq!(app.lanes.len(), MAX_CLOSED + 1);
         assert!(app.lane(1).is_some() && app.lane(2).is_none());
-        assert_eq!(app.usage().output_tokens, 20);
     }
 
     #[test]
-    fn tab_walks_the_crew_and_esc_returns() {
+    fn tab_walks_the_agents_and_esc_returns() {
         let (mut app, now) = app();
         press(&mut app, KeyCode::Tab, now);
-        assert_eq!(app.focus, MANDOR);
+        assert_eq!(app.focus, MAIN);
         for id in 1..=3 {
-            open(&mut app, id, "tukang", now);
+            open(&mut app, id, "Gemini 4 Neon", now);
         }
         close(&mut app, 1, LaneStatus::Done, now);
         let order: Vec<_> = app.board().iter().map(|lane| lane.id).collect();
@@ -1291,10 +1270,10 @@ mod tests {
         ctrl(&mut app, 'o', now);
         assert_eq!(app.focus, 3);
         assert!(press(&mut app, KeyCode::Esc, now).is_empty());
-        assert_eq!(app.focus, MANDOR);
+        assert_eq!(app.focus, MAIN);
         app.focus = 3;
         press(&mut app, KeyCode::Enter, now);
-        assert_eq!(app.focus, MANDOR);
+        assert_eq!(app.focus, MAIN);
     }
 
     #[test]
@@ -1303,29 +1282,28 @@ mod tests {
         app.view.set(View {
             height: 10,
             max_top: 50,
-            modal_max: 0,
         });
         press(&mut app, KeyCode::PageUp, now);
-        assert_eq!(app.mandor().scroll, Scroll::At(42));
+        assert_eq!(app.main().scroll, Scroll::At(42));
         wheel(&mut app, MouseEventKind::ScrollUp, now);
-        assert_eq!(app.mandor().scroll, Scroll::At(39));
+        assert_eq!(app.main().scroll, Scroll::At(39));
         agent(&mut app, 0, AgentEvent::Text { text: "x".into() }, now);
-        assert_eq!(app.mandor().scroll, Scroll::At(39));
+        assert_eq!(app.main().scroll, Scroll::At(39));
         press(&mut app, KeyCode::End, now);
-        assert_eq!(app.mandor().scroll, Scroll::Follow);
+        assert_eq!(app.main().scroll, Scroll::Follow);
         for _ in 0..9 {
             press(&mut app, KeyCode::PageUp, now);
         }
-        assert_eq!(app.mandor().scroll, Scroll::At(0));
+        assert_eq!(app.main().scroll, Scroll::At(0));
         app.composer.set("ab");
         press(&mut app, KeyCode::Left, now);
         press(&mut app, KeyCode::End, now);
-        assert_eq!(app.mandor().scroll, Scroll::At(0));
+        assert_eq!(app.main().scroll, Scroll::At(0));
         key(&mut app, KeyCode::End, KeyModifiers::CONTROL, now);
-        assert_eq!(app.mandor().scroll, Scroll::Follow);
+        assert_eq!(app.main().scroll, Scroll::Follow);
         press(&mut app, KeyCode::PageUp, now);
         press(&mut app, KeyCode::PageDown, now);
-        assert_eq!(app.mandor().scroll, Scroll::Follow);
+        assert_eq!(app.main().scroll, Scroll::Follow);
     }
 
     #[test]
@@ -1336,16 +1314,10 @@ mod tests {
         press(&mut app, KeyCode::Down, now);
         press(&mut app, KeyCode::Down, now);
         assert_eq!(app.picked, 1);
-        // `/mode` needs a value, so Enter only fills it in.
-        assert!(press(&mut app, KeyCode::Enter, now).is_empty());
-        assert_eq!(app.composer.text(), "/mode ");
         press(&mut app, KeyCode::Tab, now);
-        assert_eq!(app.composer.text(), "/mode plan");
+        assert_eq!(app.composer.text(), "/model");
         assert!(app.popup().is_empty());
-        assert_eq!(
-            press(&mut app, KeyCode::Enter, now),
-            [UiAction::SetMode(Mode::Plan)]
-        );
+        app.composer.take();
         // A command that takes nothing runs on the first Enter.
         type_text(&mut app, "/us", now);
         assert_eq!(
@@ -1416,9 +1388,6 @@ mod tests {
         assert!(!input(Event::Key(release)));
         assert!(input(Event::Key(KeyEvent::from(KeyCode::Char('c')))));
         assert_eq!(app.composer.text(), "a\nbc");
-        let _answer = request(&mut app, 0, now);
-        app.on_input(&Event::Paste("y".into()), now);
-        assert_eq!(app.composer.text(), "a\nbc");
     }
 
     fn mouse(kind: MouseEventKind) -> MouseEvent {
@@ -1448,7 +1417,7 @@ mod tests {
                 native_id: "s".into(),
             },
             AgentEvent::Model {
-                name: "opus 5".into(),
+                name: "Claude Opus 5".into(),
             },
             AgentEvent::Thought { text: "h".into() },
             AgentEvent::Thought { text: "m".into() },
@@ -1471,13 +1440,7 @@ mod tests {
             agent(&mut app, 0, event, now);
         }
         app.on_event(finish(Some("boom")), now);
-        let items: Vec<_> = app
-            .mandor()
-            .entries
-            .iter()
-            .skip(1)
-            .map(|e| &e.item)
-            .collect();
+        let items: Vec<_> = app.main().entries.iter().skip(1).map(|e| &e.item).collect();
         let tool = |id: &str, detail: &str, ok| Item::Tool {
             id: id.into(),
             name: "Edit".into(),
@@ -1496,39 +1459,28 @@ mod tests {
                 &Item::Error("boom".into()),
             ]
         );
-        assert_eq!(app.mandor().model.as_deref(), Some("opus 5"));
-    }
-
-    #[test]
-    fn the_crew_can_be_reseated() {
-        let (mut app, now) = app();
-        let crew = vec![
-            ("mandor".into(), "kiro:auto/high".into()),
-            ("odd".into(), "llama".into()),
-        ];
-        app.on_event(EngineEvent::CrewChanged { crew }, now);
-        assert_eq!(app.mandor().provider, ProviderId::Kiro);
-        assert_eq!(app.mandor().model.as_deref(), Some("auto"));
-        app.on_event(EngineEvent::CrewChanged { crew: vec![] }, now);
-        assert_eq!(app.mandor().provider, ProviderId::Kiro);
+        assert_eq!(app.main().name, ("Claude Opus 5"));
     }
 
     #[test]
     fn motion_stops_when_nothing_happens() {
         let (mut app, now) = app();
-        assert_eq!(app.frame_interval(now), None);
+        assert_eq!(app.frame_interval(), None);
+        send(&mut app, "/model", now);
+        assert!(app.frame_interval().is_some());
+        for provider in ProviderId::ALL {
+            offer(&mut app, provider, now);
+        }
+        assert_eq!(app.frame_interval(), None);
+        press(&mut app, KeyCode::Esc, now);
         let later = now + secs(1);
         send(&mut app, "go", later);
-        assert!(app.frame_interval(later).is_some());
-        let _answer = request(&mut app, 0, later);
-        assert_eq!(app.frame_interval(later), Some(ms(50)));
-        app.presented(SCREEN, later);
-        assert_eq!(app.frame_interval(later + secs(1)), Some(ms(250)));
+        assert!(app.frame_interval().is_some());
         app.on_event(finish(None), later);
-        assert_eq!(app.frame_interval(later), None);
+        assert_eq!(app.frame_interval(), None);
         ctrl(&mut app, 'c', later);
-        assert!(app.frame_interval(later).is_some());
-        app.presented(SCREEN, later + secs(3));
-        assert_eq!(app.frame_interval(later + secs(3)), None);
+        assert!(app.frame_interval().is_some());
+        app.presented(later + secs(3));
+        assert_eq!(app.frame_interval(), None);
     }
 }

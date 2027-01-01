@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs kd (KerjainDong).
+# Installs kd.
 #
 #   curl -fsSL https://raw.githubusercontent.com/kodin00/kd/master/install.sh | sh
 #
@@ -54,10 +54,10 @@ cleanup() {
 
 banner() {
     say "${yellow}${bold}   _       _ ${reset}"
-    say "${yellow}${bold}  | | ____| |${reset}   ${bold}KerjainDong${reset}"
-    say "${yellow}${bold}  | |/ / _\` |${reset}   one terminal, a whole crew"
+    say "${yellow}${bold}  | | ____| |${reset}   ${bold}kd${reset}"
+    say "${yellow}${bold}  | |/ / _\` |${reset}   coding agents, one terminal"
     say "${yellow}${bold}  |   < (_| |${reset}"
-    say "${yellow}${bold}  |_|\\_\\__,_|${reset}   ${dim}Kerjain dong!${reset}"
+    say "${yellow}${bold}  |_|\\_\\__,_|${reset}"
     say ""
 }
 
@@ -200,7 +200,7 @@ from_source() {
     git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$ref" -- \
         "$repo_url" "$tmp/src" </dev/null || die "cannot clone $repo_url"
 
-    step "Building with $builder, this takes a few minutes. Ngopi dulu."
+    step "Building with $builder, this takes a few minutes."
     if [ "$builder" = mise ]; then
         # From outside the checkout, so its mise.toml needs no trust and only Rust is installed.
         rust=$(sed -n 's/^channel = "\([0-9.]*\)"$/\1/p' "$tmp/src/rust-toolchain.toml")
@@ -257,12 +257,12 @@ path_advice() {
 
 next_steps() {
     say ""
-    say "${green}Beres!${reset} ${installed:-kd} is in $install_dir/kd"
+    say "${green}Done.${reset} ${installed:-kd} is in $install_dir/kd"
     path_advice
     say ""
     say "Next:"
     say "  ${bold}kd login claude${reset}   ${dim}# or antigravity, kiro, codex${reset}"
-    say "  ${bold}kd${reset}                ${dim}# meet the crew${reset}"
+    say "  ${bold}kd${reset}                ${dim}# pick a model and go${reset}"
 }
 
 main() {

@@ -68,20 +68,26 @@ impl Desk {
     }
 }
 
+/// Answers the version, the sign-in, the list of models and prompts.
 const CLAUDE: &str = r#"case "$*" in
 --version) echo "9.9.9 (Claude Code)"; exit ;;
 "auth status --json") echo '{"loggedIn":true}'; exit ;;
 esac
-read -r prompt; printf '%s\n' "$prompt" >> "$(dirname "$0")/prompts"
-echo '{"type":"system","subtype":"init","session_id":"c-1","model":"opus"}'
-echo '{"type":"result","is_error":false,"result":"beres","usage":{"input_tokens":1,"output_tokens":2}}'"#;
+read -r prompt
+case "$prompt" in *'"initialize"'*)
+  echo '{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{"models":[{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","description":"For complex work","supportedEffortLevels":["low","high"]}]}}}'
+  exit ;;
+esac
+printf '%s\n' "$prompt" >> "$(dirname "$0")/prompts"
+echo '{"type":"system","subtype":"init","session_id":"c-1","model":"claude-opus-5-6"}'
+echo '{"type":"result","is_error":false,"result":"done","usage":{"input_tokens":1,"output_tokens":2}}'"#;
 
 #[test]
 fn the_command_line_is_consistent() {
     Cli::command().debug_assert();
     for wrong in [
         &["kd", "login", "aol"][..],
-        &["kd", "--mode", "chaos"],
+        &["kd", "--mode", "yolo"],
         &["kd", "-c", "-r", "x"],
     ] {
         assert!(Cli::try_parse_from(wrong).is_err(), "{wrong:?}");
@@ -95,28 +101,30 @@ fn the_command_line_is_consistent() {
 fn runs_one_prompt() {
     let mut desk = Desk::new();
     desk.install("claude", CLAUDE);
-    desk.file("project/.kd/config.toml", "mode = \"yolo\"\n");
-    let first = desk.kd(&["run", "fix", "it"]);
     assert!(
-        first.succeeded() && first.out == "beres\n",
+        desk.kd(&["run", "x"]).err.contains("Pick a model first"),
+        "nothing is chosen for the user"
+    );
+    let first = desk.kd(&["run", "-m", "opus", "fix", "it"]);
+    assert!(
+        first.succeeded() && first.out == "done\n",
         "{:?} {}",
         first.code,
         first.err
     );
-    assert!(first.err.contains("may only set the crew"));
     desk.input = "the diff".into();
     assert!(
         desk.kd(&["run", "-c", "--json", "review", "-"])
             .out
             .contains(r#""event":"turn_finished""#)
     );
-    assert!(desk.kd(&["run"]).succeeded());
+    assert!(desk.kd(&["run", "-m", "claude"]).succeeded());
     let prompts = fs::read_to_string(desk.root.path().join("bin/prompts")).unwrap();
     for part in ["fix it", "the diff"] {
         assert!(prompts.contains(part), "{part} in {prompts}");
     }
     let sessions = desk.kd(&["sessions"]).out;
-    assert_eq!(sessions.lines().count(), 2, "{sessions}");
+    assert_eq!(sessions.lines().count(), 3, "{sessions}");
     assert!(sessions.contains("just now") && sessions.contains("fix it"));
     desk.input.clear();
     assert!(desk.kd(&["run"]).error().contains("nothing to do"));
@@ -130,8 +138,15 @@ fn runs_one_prompt() {
 #[test]
 fn a_failed_turn_is_a_failed_command() {
     let desk = Desk::new();
+    desk.install("claude", CLAUDE);
+    assert!(
+        desk.kd(&["run", "-m", "llama", "x"])
+            .error()
+            .contains("no model like `llama`")
+    );
+    desk.kd(&["run", "-m", "opus", "x"]);
     desk.install("claude", "echo kaput >&2; exit 3");
-    let failed = desk.kd(&["run", "x"]);
+    let failed = desk.kd(&["run", "-c", "x"]);
     assert!(!failed.succeeded() && failed.code.is_ok());
     assert!(failed.err.contains("kaput"), "{}", failed.err);
 }
@@ -216,7 +231,7 @@ done"#
 fn the_doctor_knows_who_can_work() {
     let desk = Desk::new();
     let sick = desk.kd(&["doctor"]);
-    assert!(!sick.succeeded() && sick.out.contains("not ready"));
+    assert!(!sick.succeeded() && sick.out.contains("No provider is ready"));
     desk.install("claude", CLAUDE);
     desk.install("codex", r#"[ "$*" = --version ] && echo codex-cli 1"#);
     desk.install("agy", "echo 1.0");
@@ -233,13 +248,10 @@ fn the_doctor_knows_who_can_work() {
         "kd login codex",
         "sign-in unknown",
         "not installed",
-        "seats: pengawas",
         "1 waiting",
-        "can lead",
     ] {
         assert!(fine.out.contains(part), "{part} in {}", fine.out);
     }
-    assert!(!desk.kd(&["doctor", "--crew", "mandor=codex"]).succeeded());
     fs::remove_dir_all(desk.root.path().join("project/.git")).unwrap();
     assert!(desk.kd(&["doctor"]).out.contains("not a git repository"));
 }
@@ -256,8 +268,15 @@ fn lists_what_the_harnesses_have() {
     );
     let skills = desk.kd(&["skills"]).out;
     assert!(skills.contains("/ship") && skills.contains("claude") && !skills.contains('\u{1b}'));
-    let crew = desk.kd(&["crew", "--crew", "worker=kiro"]).out;
-    assert!(crew.starts_with("mandor") && crew.contains("claude:opus") && crew.contains("kiro"));
+    desk.install("claude", CLAUDE);
+    let models = desk.kd(&["models"]).out;
+    for part in [
+        "Claude Opus 5.6",
+        "claude:claude-opus-5-6",
+        "Kiro is not installed",
+    ] {
+        assert!(models.contains(part), "{part} in {models}");
+    }
 }
 
 #[test]
@@ -297,14 +316,14 @@ fn project_servers_run_only_when_trusted() {
 #[test]
 fn init_writes_the_defaults_once() {
     let desk = Desk::new();
-    assert!(desk.kd(&["init"]).succeeded() && desk.kd(&["init", "--user"]).succeeded());
-    let (config, warnings) = Config::load(&Paths::sandbox(desk.root.path())).unwrap();
-    assert_eq!((config, warnings), (Config::default(), vec![]));
+    assert!(desk.kd(&["init"]).succeeded());
+    let config = Config::load(&Paths::sandbox(desk.root.path())).unwrap();
+    assert_eq!(config, Config::default());
     assert!(desk.kd(&["init"]).error().contains("could not write"));
 }
 
 #[test]
-fn shows_home_as_a_tilde() {
+fn names_the_project_after_its_directory() {
     let desk = Desk::new();
     let mut nothing = io::empty();
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -318,11 +337,9 @@ fn shows_home_as_a_tilde() {
         out: &mut out,
         err: &mut err,
     };
-    assert!(app.project().ends_with("/project"));
-    app.paths.project = app.paths.home.join("code/kd");
-    assert_eq!(app.project(), "~/code/kd");
-    app.paths.project = app.paths.home.clone();
-    assert_eq!(app.project(), "~");
+    assert_eq!(app.project(), "project");
+    app.paths.project = "/".into();
+    assert_eq!(app.project(), "/");
     assert!(is_closed_pipe(
         &io::Error::from(io::ErrorKind::BrokenPipe).into()
     ));

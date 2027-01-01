@@ -298,10 +298,13 @@ mod tests {
 
     #[test]
     fn moving_and_deleting_by_word_and_line() {
-        assert_eq!(after("gas pol  |", Composer::word_left), "gas |pol  ");
-        assert_eq!(after("gas| pol aja", Composer::word_right), "gas pol| aja");
-        assert_eq!(after("gas pol|", Composer::word_right), "gas pol|");
-        assert_eq!(after("gas pol|", Composer::delete_word), "gas |");
+        assert_eq!(after("one two  |", Composer::word_left), "one |two  ");
+        assert_eq!(
+            after("one| two three", Composer::word_right),
+            "one two| three"
+        );
+        assert_eq!(after("one two|", Composer::word_right), "one two|");
+        assert_eq!(after("one two|", Composer::delete_word), "one |");
         assert_eq!(after("a\nbc|d", Composer::delete_to_start), "a\n|d");
         assert_eq!(after("b|cd\ne", Composer::delete_to_end), "b|\ne");
         assert_eq!(after("a\nbc|d\ne", Composer::home), "a\n|bcd\ne");

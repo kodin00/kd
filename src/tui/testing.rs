@@ -10,8 +10,8 @@ use ratatui::{
 };
 
 use crate::{
-    config::{Mode, ProviderId},
-    event::{AgentEvent, EngineEvent, LaneId, LaneStatus, UiAction},
+    config::ProviderId,
+    event::{AgentEvent, EngineEvent, LaneId, LaneStatus, ModelInfo, UiAction},
 };
 
 use super::{Boot, render::render, state::App, theme::Depth};
@@ -24,15 +24,25 @@ pub fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
+pub fn model(provider: ProviderId, id: &str, name: &str) -> ModelInfo {
+    ModelInfo {
+        provider,
+        id: id.into(),
+        name: name.into(),
+        about: String::new(),
+        efforts: Vec::new(),
+    }
+}
+
 pub fn boot() -> Boot {
     Boot {
-        mode: Mode::Ask,
-        project: "warung".into(),
-        crew: vec![
-            ("mandor".into(), "claude:opus".into()),
-            ("pengawas".into(), "kiro".into()),
-            ("tukang".into(), "antigravity:neon".into()),
-        ],
+        project: "shop".into(),
+        branch: Some("master".into()),
+        model: Some(model(
+            ProviderId::Claude,
+            "claude-opus-5-6",
+            "Claude Opus 5.6",
+        )),
         skills: vec!["deploy".into()],
         notices: vec!["boot warning".into()],
     }
@@ -71,11 +81,11 @@ pub fn agent(app: &mut App, lane: LaneId, agent: AgentEvent, now: Instant) {
     app.on_event(EngineEvent::Lane { lane, agent }, now);
 }
 
-pub fn open(app: &mut App, lane: LaneId, role: &str, now: Instant) {
+pub fn open(app: &mut App, lane: LaneId, name: &str, now: Instant) {
     app.on_event(
         EngineEvent::LaneOpened {
             lane,
-            role: role.into(),
+            name: name.into(),
             provider: ProviderId::Antigravity,
             model: Some("m1".into()),
             title: "the job".into(),
@@ -93,6 +103,26 @@ pub fn close(app: &mut App, lane: LaneId, status: LaneStatus, now: Instant) {
         },
         now,
     );
+}
+
+/// The provider answers with the models it has.
+pub fn offer(app: &mut App, provider: ProviderId, now: Instant) {
+    let mut models = match provider {
+        ProviderId::Claude => vec![
+            model(provider, "claude-opus-5-6", "Claude Opus 5.6"),
+            model(provider, "claude-sonnet-5-6", "Claude Sonnet 5.6"),
+        ],
+        ProviderId::Antigravity => vec![model(provider, "gemini-4-neon", "Gemini 4 Neon")],
+        ProviderId::Kiro => vec![model(provider, "auto", "Kiro Auto")],
+        ProviderId::Codex => vec![model(provider, "gpt-6.2-sol", "GPT-6.2-Sol")],
+    };
+    models[0].about = "Deep work".into();
+    let event = EngineEvent::Models {
+        provider,
+        models,
+        problem: None,
+    };
+    app.on_event(event, now);
 }
 
 /// Draws one frame.

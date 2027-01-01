@@ -249,6 +249,12 @@ impl Repo {
         .map(drop)
     }
 
+    /// The branch that is checked out, or `None` between branches.
+    #[must_use]
+    pub fn branch(&self) -> Option<String> {
+        run(&self.top, ["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()
+    }
+
     /// `git diff --stat` against HEAD, plus untracked files.
     pub fn summary(&self) -> Result<String> {
         let stat = raw(

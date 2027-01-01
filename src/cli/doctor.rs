@@ -5,19 +5,19 @@ use std::{process::ExitCode, thread};
 use anyhow::Result;
 
 use crate::{
-    config::ProviderId,
+    config::{Config, ProviderId},
     git::Repo,
     mcp::catalog,
     provider::auth::{self, Status},
     skills,
 };
 
-use super::{App, Flags};
+use super::App;
 
 impl App<'_> {
-    /// Fails when the orchestrator cannot work.
-    pub(super) fn doctor(&mut self, flags: &Flags) -> Result<ExitCode> {
-        let (config, mut warnings) = self.config(flags)?;
+    /// Fails when no provider can work.
+    pub(super) fn doctor(&mut self) -> Result<ExitCode> {
+        let config = Config::load(&self.paths)?;
         // Every probe starts a vendor CLI, and some take a second to wake up.
         let found: Vec<_> = thread::scope(|scope| {
             let probes = ProviderId::ALL.map(|id| {
@@ -32,16 +32,8 @@ impl App<'_> {
                 .zip(probes.map(|probe| probe.join().ok().flatten()))
                 .collect()
         });
-        let lead = config.lead().provider;
         let mut ready = false;
         for (id, state) in found {
-            let seats: Vec<_> = config
-                .crew
-                .iter()
-                .filter(|(_, role)| role.provider == id)
-                .map(|(name, _)| name.as_str())
-                .collect();
-            let seats = seats.join(", ");
             let (fact, hint) = match &state {
                 None => (
                     self.style.dim("not installed"),
@@ -69,11 +61,11 @@ impl App<'_> {
                 }
             };
             let usable = state.is_some_and(|(_, status)| status != Status::SignedOut);
-            ready |= usable && id == lead;
-            let mark = match (usable, seats.is_empty()) {
-                (true, _) => self.style.good("●"),
-                (false, true) => self.style.dim("○"),
-                (false, false) => self.style.bad("●"),
+            ready |= usable;
+            let mark = if usable {
+                self.style.good("●")
+            } else {
+                self.style.dim("○")
             };
             let name = id.label();
             writeln!(
@@ -82,15 +74,11 @@ impl App<'_> {
                 self.style.strong(name),
                 super::pad(name, 14)
             )?;
-            if !seats.is_empty() {
-                writeln!(self.out, "  {}", self.style.dim(&format!("seats: {seats}")))?;
-            }
             if !hint.is_empty() {
                 writeln!(self.out, "  {hint}")?;
             }
         }
-        let (servers, complaints) = catalog::discover(&self.paths);
-        warnings.extend(complaints);
+        let (servers, mut warnings) = catalog::discover(&self.paths);
         let waiting = servers.iter().filter(|server| !server.trusted).count();
         writeln!(
             self.out,
@@ -108,20 +96,12 @@ impl App<'_> {
         }
         self.warn(&warnings)?;
         if ready {
-            writeln!(
-                self.out,
-                "{} {} can lead. Kerjain dong!",
-                self.style.good("✓"),
-                lead.label()
-            )?;
             return Ok(ExitCode::SUCCESS);
         }
-        let hint = "sign in, or seat another one with `--crew mandor=<provider>`";
         writeln!(
             self.out,
-            "{} {} leads the crew but is not ready: {hint}",
-            self.style.bad("✗"),
-            lead.label()
+            "{} No provider is ready. Sign in to one: `kd login claude`",
+            self.style.bad("✗")
         )?;
         Ok(ExitCode::FAILURE)
     }

@@ -1,4 +1,4 @@
-//! Puts a frame together: conversation, crew box, composer and status line.
+//! Puts a frame together: conversation, agents, composer and status line.
 
 use std::time::Instant;
 
@@ -6,18 +6,17 @@ use ratatui::{
     Frame,
     buffer::Buffer,
     layout::Rect,
-    style::Modifier,
     text::{Line, Span},
-    widgets::{Block, BorderType, Clear, Widget},
 };
 
-use crate::{config::Mode, event::MANDOR};
+use crate::event::{MAIN, Usage};
 
 use super::{
-    crew, modal,
+    agents,
+    command::Choice,
     state::{App, Item, Status},
-    text::{Fold, clean, clock, count, put, truncate, width, wrap},
-    theme::{BLACK, ERR, FG, LILAC, MUTED, PURPLE, WARN, bold, ink, selected},
+    text::{Fold, clock, count, one_line, put, truncate, width, wrap},
+    theme::{ERR, FG, MUTED, PURPLE, WARN, bold, ink, selected},
     transcript,
 };
 
@@ -28,46 +27,50 @@ const SPINNER: [&str; 8] = ["⣷", "⣯", "⣟", "⡿", "⢿", "⣻", "⣽", "�
 /// Where everything goes, top to bottom. Empty rectangles mean there is no room.
 #[derive(Debug, Clone, Copy)]
 struct Areas {
-    /// The crew on narrow windows.
+    /// The agents on narrow windows.
     strip: Rect,
     body: Rect,
-    /// The crew on wide ones, in the top right corner of the body.
-    crew: Option<Rect>,
+    /// The agents on wide ones, in the top right corner of the body.
+    agents: Option<Rect>,
     queue: Rect,
     info: Rect,
+    /// Completions, or the list the user picks from.
+    panel: Rect,
     composer: Rect,
     status: Rect,
 }
 
-/// Whether the composer has a border at this height.
-const fn boxed(area: Rect) -> bool {
-    area.height >= 9
-}
-
-fn areas(app: &App, area: Rect, composer_rows: usize, info: bool) -> Areas {
+fn areas(app: &App, area: Rect, composer_rows: usize, info: bool, panel: usize) -> Areas {
     let h = area.height;
     let status = u16::from(h >= 3);
-    let border = if boxed(area) { 2 } else { 0 };
-    let rows = (composer_rows.min(8) as u16).clamp(1, (h / 4).max(1));
-    let composer = (rows + border).min(h);
-    let info = u16::from(info && h >= 6);
+    let composer = (composer_rows.min(8) as u16).clamp(1, (h / 4).max(1));
+    // Blank rows are all that sets the text field apart.
+    let above = u16::from(h >= 8);
+    let below = u16::from(h >= 14);
+    let info = if info && h >= 6 { 1 + above } else { 0 };
     let queue = if h >= 12 {
         app.queue.len().min(MAX_QUEUE) as u16
     } else {
         0
     };
-    let body = h.saturating_sub(status + composer + info + queue);
+    let fixed = above + queue + info + composer + below + status;
+    let panel = match (panel as u16).min(h.saturating_sub(fixed + above)) {
+        0 => 0,
+        rows => rows + above,
+    };
+    let body = h.saturating_sub(fixed + panel);
     let row = |y: u16, height: u16| Rect::new(area.x, area.y + y.min(h), area.width, height);
     let mut out = Areas {
         strip: row(0, 0),
         body: row(0, body),
-        crew: crew::place(app, row(0, body)),
-        queue: row(body, queue),
-        info: row(body + queue, info),
-        composer: row(body + queue + info, composer),
+        agents: agents::place(app, row(0, body)),
+        queue: row(body + above, queue),
+        info: row(body + above + queue, info.min(1)),
+        panel: row(body + above + queue + info, panel.saturating_sub(above)),
+        composer: row(body + above + queue + info + panel, composer.min(h)),
         status: row(h - status, status),
     };
-    if out.crew.is_none() && app.lanes.len() > 1 && body >= 4 {
+    if out.agents.is_none() && app.lanes.len() > 1 && body >= 4 {
         out.strip = row(0, 1);
         out.body = row(2, body - 2);
     }
@@ -77,34 +80,36 @@ fn areas(app: &App, area: Rect, composer_rows: usize, info: bool) -> Areas {
 /// Draws the whole interface.
 pub fn render(app: &App, frame: &mut Frame, now: Instant) {
     let area = frame.area();
-    // Borders and padding on both sides, and the mark in front of the text.
-    let chrome = if boxed(area) { 6 } else { 2 };
-    let room = usize::from(area.width).saturating_sub(chrome);
+    // A margin on both sides and the mark in front of the text.
+    let room = usize::from(area.width).saturating_sub(4);
     let (rows, cursor) = app.composer.layout(room);
     let info = info_line(app, now);
-    let at = areas(app, area, rows.len(), info.is_some());
+    let choices = app.popup();
+    let panel = match &app.picker {
+        Some(picker) => picker.height(&app.offers),
+        None => choices.len().min(MAX_POPUP),
+    };
+    let at = areas(app, area, rows.len(), info.is_some(), panel);
     let buf = frame.buffer_mut();
-    buf.set_style(area, ink(FG).bg(BLACK));
 
     if at.strip.height > 0 {
-        crew::strip(app, at.strip, buf);
+        agents::strip(app, at.strip, buf);
     }
     if app.is_fresh() {
         welcome(app, at.body, buf);
     } else {
-        // Text stays left of the crew box, and off the line above the composer.
-        let taken = at.crew.map_or(0, |crew| crew.width + 1);
-        let air = u16::from(at.body.height >= 8);
+        // Text stays left of the list of agents.
+        let taken = at.agents.map_or(0, |list| list.width + 1);
         let pane = Rect::new(
             at.body.x + 1.min(at.body.width),
             at.body.y,
             at.body.width.saturating_sub(2 + taken),
-            at.body.height - air,
+            at.body.height,
         );
         transcript::draw(app, app.focused(), pane, buf);
     }
-    if let Some(rect) = at.crew {
-        crew::draw(app, rect, buf, now);
+    if let Some(rect) = at.agents {
+        agents::draw(app, rect, buf, now);
     }
     for (y, text) in (at.queue.y..at.queue.bottom()).zip(&app.queue) {
         let room = usize::from(at.queue.width).saturating_sub(10);
@@ -115,54 +120,59 @@ pub fn render(app: &App, frame: &mut Frame, now: Instant) {
     if let Some(line) = info {
         put(buf, at.info, at.info.x + 1, at.info.y, &line);
     }
-    let cursor = composer(app, at.composer, buf, &rows, cursor);
-    popup(app, at.composer, buf);
+    let mut cursor = composer(app, at.composer, buf, &rows, cursor);
+    let panel = Rect::new(
+        at.panel.x + 1.min(at.panel.width),
+        at.panel.y,
+        at.panel.width.saturating_sub(2),
+        at.panel.height,
+    );
+    if let Some(picker) = &app.picker {
+        cursor = (panel.area() > 0).then(|| picker.draw(app, panel, buf, spinner(app, now)));
+    } else {
+        popup(app, &choices, panel, buf);
+    }
     status(app, at.status, buf);
-    modal::draw(app, area, buf, now);
     app.depth.apply(buf);
-    if let Some(cursor) = cursor
-        && app.asks.is_empty()
-    {
+    if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
     }
 }
 
 /// The screen before the first prompt.
 fn welcome(app: &App, area: Rect, buf: &mut Buffer) {
-    let quiet = |text: String| Line::styled(text, ink(MUTED));
+    let quiet = |text: &str| Line::styled(text.to_string(), ink(MUTED));
+    let model = match &app.main().name {
+        name if name.is_empty() => quiet("No model yet"),
+        name => Line::styled(name.clone(), ink(FG)),
+    };
     let mut lines = vec![
         Line::default(),
-        Line::from(vec![
-            Span::styled("kd", bold(LILAC)),
-            Span::styled("  KerjainDong", bold(FG)),
-        ]),
-        quiet(app.project.clone()),
+        Line::styled("kd", bold(PURPLE)),
+        quiet(&app.project),
+        model,
         Line::default(),
     ];
-    let names = app.crew.iter().map(|(role, _)| width(role)).max();
-    let names = names.unwrap_or(0);
-    lines.extend(app.crew.iter().map(|(role, spec)| {
-        Line::from(vec![
-            Span::styled(format!("{role:<names$}   "), ink(FG)),
-            Span::styled(spec.clone(), ink(MUTED)),
-        ])
-    }));
-    lines.push(Line::default());
     let room = usize::from(area.width.saturating_sub(4)).min(90);
-    for entry in &app.mandor().entries {
+    for entry in &app.main().entries {
         if let Item::Notice(text) = &entry.item {
-            let text = Span::styled(clean(text).replace('\n', " "), ink(WARN));
+            let text = Span::styled(one_line(text), ink(WARN));
             let mark = [Span::styled("! ", ink(WARN))];
             lines.extend(wrap(&[text], room, &mark, &[Span::raw("  ")], Fold::Words));
             lines.push(Line::default());
         }
     }
     lines.push(quiet(
-        "Type a job and press Enter. / lists the commands.".into(),
+        "/model switches the model, /login signs in, / lists the rest.",
     ));
+    lines.push(quiet("Agents run with full access and never ask."));
     for (y, line) in (area.y..area.bottom()).zip(&lines) {
-        put(buf, area, area.x + 2, y, line);
+        put(buf, area, area.x + 1, y, line);
     }
+}
+
+fn spinner(app: &App, now: Instant) -> &'static str {
+    SPINNER[(app.clock(now).as_millis() / 90) as usize % SPINNER.len()]
 }
 
 /// One line above the composer: an error, the quit warning, the worker on screen or the turn.
@@ -176,9 +186,9 @@ fn info_line(app: &App, now: Instant) -> Option<Line<'static>> {
     let lane = app.focused();
     let working = lane.status == Status::Working;
     let (text, hint) = if app.turn.is_some_and(|turn| turn.cancelling) {
-        ("Stopping the crew".to_string(), "")
-    } else if lane.id != MANDOR {
-        (format!("{}  {}", lane.role, lane.seat()), "Esc goes back")
+        ("Stopping".to_string(), "")
+    } else if lane.id != MAIN {
+        (lane.name.clone(), "Esc goes back")
     } else if app.turn.is_some() {
         ("Working".to_string(), "Esc to stop")
     } else {
@@ -186,8 +196,7 @@ fn info_line(app: &App, now: Instant) -> Option<Line<'static>> {
     };
     let mut spans = Vec::new();
     if working {
-        let frame = (app.clock(now).as_millis() / 90) as usize % SPINNER.len();
-        spans.push(Span::styled(format!("{} ", SPINNER[frame]), ink(LILAC)));
+        spans.push(Span::styled(format!("{} ", spinner(app, now)), ink(PURPLE)));
     }
     spans.push(Span::styled(text, ink(FG)));
     let time = clock(lane.elapsed(now));
@@ -203,17 +212,13 @@ fn composer(
     rows: &[String],
     cursor: (usize, usize),
 ) -> Option<(u16, u16)> {
-    let mut text = area;
-    if area.height >= 3 {
-        let yolo = app.mode == Mode::Yolo;
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(ink(if yolo { ERR } else { PURPLE }))
-            .render(area, buf);
-        let w = area.width.saturating_sub(4);
-        text = Rect::new(area.x + 2, area.y + 1, w, area.height - 2).intersection(area);
-    }
-    put(buf, text, text.x, text.y, &Line::styled("❯", bold(LILAC)));
+    let text = Rect::new(
+        area.x + 1.min(area.width),
+        area.y,
+        area.width.saturating_sub(2),
+        area.height,
+    );
+    put(buf, text, text.x, text.y, &Line::styled("❯", bold(PURPLE)));
     let height = usize::from(text.height);
     let first = (cursor.0 + 1).saturating_sub(height);
     let x = text.x + 2;
@@ -232,21 +237,9 @@ fn composer(
     text.contains(at.into()).then_some(at)
 }
 
-/// Completions, floating over the conversation.
-fn popup(app: &App, composer: Rect, buf: &mut Buffer) {
-    let choices = app.popup();
-    let rows = choices.len().min(MAX_POPUP).min(composer.y.into());
-    if rows == 0 {
-        return;
-    }
-    let area = Rect::new(
-        composer.x + 1.min(composer.width),
-        composer.y - rows as u16,
-        composer.width.saturating_sub(2).min(72),
-        rows as u16,
-    );
-    Clear.render(area, buf);
-    buf.set_style(area, ink(FG).bg(BLACK));
+/// Completions for the slash command being typed.
+fn popup(app: &App, choices: &[Choice], area: Rect, buf: &mut Buffer) {
+    let rows = usize::from(area.height);
     let names = choices.iter().map(|c| width(&c.insert)).max().unwrap_or(0);
     let names = names.min(28);
     let first = (app.picked + 1).saturating_sub(rows);
@@ -255,7 +248,7 @@ fn popup(app: &App, composer: Rect, buf: &mut Buffer) {
         if n == app.picked {
             buf.set_style(Rect::new(area.x, y, area.width, 1), selected());
             name = selected();
-            about = selected().remove_modifier(Modifier::BOLD);
+            about = selected();
         }
         let insert = truncate(choice.insert.trim_end(), names);
         let line = Line::from(vec![
@@ -266,47 +259,72 @@ fn popup(app: &App, composer: Rect, buf: &mut Buffer) {
     }
 }
 
-/// Mode, seat, usage and key hints. Hints go first when space runs out.
+/// Model and folder on the left, context, tokens and speed on the right. What was not reported
+/// is left out, and so is what does not fit, least important first.
 fn status(app: &App, area: Rect, buf: &mut Buffer) {
-    if area.height == 0 {
-        return;
-    }
-    let mode = match app.mode {
-        Mode::Yolo => {
-            let text = if area.width >= 90 {
-                " YOLO: RUNS EVERYTHING WITHOUT ASKING "
-            } else {
-                " YOLO "
-            };
-            Span::styled(text, bold(BLACK).bg(ERR))
-        }
-        mode => Span::styled(format!(" {mode} "), selected()),
+    let lane = app.focused();
+    let (name, ink_name) = match lane.name.as_str() {
+        "" => ("No model", ink(WARN)),
+        name => (name, bold(FG)),
     };
-    let mut facts = vec![app.mandor().seat()];
-    let usage = app.usage();
-    if usage.input_tokens + usage.output_tokens > 0 {
-        facts.push(format!(
-            "↑{} ↓{}",
-            count(usage.input_tokens),
-            count(usage.output_tokens)
-        ));
-    }
-    if let Some(cost) = usage.cost_usd {
-        facts.push(format!("${cost:.2}"));
-    }
-    facts.push(truncate(&app.project, 24));
-    let facts = Span::styled(format!("  {}", facts.join("  ")), ink(MUTED));
-    let line = Line::from(vec![mode, facts]);
-    put(buf, area, area.x, area.y, &line);
-    let mut x = area.right();
-    for hint in ["/ commands", "Shift+Tab mode", "Tab crew"] {
-        let size = width(hint) as u16 + 2;
-        if x < area.x + line.width() as u16 + size + 2 {
-            break;
+    let branch = app.branch.as_ref().map(|name| format!(" ({name})"));
+    let share = |used: u64, window: u64| used as f64 / window as f64 * 100.0;
+    let (context, short) = match lane.context {
+        None => (None, None),
+        Some((used, Some(window))) if window > 0 => {
+            let share = format!("ctx {:.0}%", share(used, window));
+            let full = format!("{share} ({}/{})", count(used), count(window));
+            (Some(full), Some(share))
         }
-        x -= size;
-        put(buf, area, x, area.y, &Line::styled(hint, ink(MUTED)));
-    }
+        Some((used, _)) => {
+            let text = format!("ctx {}", count(used));
+            (Some(text.clone()), Some(text))
+        }
+    };
+    let Usage {
+        input_tokens: input,
+        output_tokens: output,
+        ..
+    } = lane.usage;
+    let tokens = (input + output > 0).then(|| format!("↑{} ↓{}", count(input), count(output)));
+    let speed = lane.speed.map(|speed| format!("{speed:.0} tok/s"));
+
+    let room = usize::from(area.width.saturating_sub(2));
+    let layout = |level: usize| {
+        let place = match (&branch, level) {
+            (Some(branch), 2..) => format!("   {}{branch}", app.project),
+            _ => format!("   {}", app.project),
+        };
+        let facts = [
+            if level > 0 { &context } else { &short },
+            if level > 2 { &tokens } else { &None },
+            if level > 3 { &speed } else { &None },
+        ];
+        let facts: Vec<&str> = facts.into_iter().flatten().map(String::as_str).collect();
+        (place, facts.join("  "))
+    };
+    let fits =
+        |(place, facts): &(String, String)| width(name) + width(place) + width(facts) + 3 <= room;
+    let (place, facts) = (0..5)
+        .rev()
+        .map(layout)
+        .find(fits)
+        .unwrap_or_else(|| layout(0));
+    let left = Line::from(vec![
+        Span::styled(name, ink_name),
+        Span::styled(place, ink(FG)),
+    ]);
+    let size = width(&facts).min(room) as u16;
+    let inner = Rect::new(area.x + 1.min(area.width), area.y, room as u16, area.height);
+    let (x, gap) = (inner.right() - size, u16::from(size > 0));
+    let clip = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width.saturating_sub(size + gap),
+        inner.height,
+    );
+    put(buf, clip, clip.x, clip.y, &left);
+    put(buf, inner, x, inner.y, &Line::styled(facts, ink(MUTED)));
 }
 
 #[cfg(test)]
@@ -315,7 +333,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        event::{AgentEvent, EngineEvent, PermissionRequest, ToolKind, Usage},
+        config::ProviderId,
+        event::{AgentEvent, EngineEvent},
         tui::{testing::*, theme::Depth},
     };
 
@@ -337,7 +356,7 @@ mod tests {
         }
         send(&mut app, "go", now);
         for id in 1..6 {
-            open(&mut app, id, "tukang", now);
+            open(&mut app, id, "Gemini 4 Neon", now);
         }
         agent(
             &mut app,
@@ -350,67 +369,97 @@ mod tests {
         for text in ["a", "b", "c", "d"] {
             send(&mut app, text, now);
         }
+        for list in ["/model", "/login"] {
+            send(&mut app, list, now);
+            for (w, h) in sizes() {
+                screen(&app, w, h, now);
+            }
+            press(&mut app, KeyCode::Esc, now);
+        }
         for text in ["/", "日本語\nmore\nlines", "/wat"] {
             app.composer.set(text);
             for (w, h) in sizes() {
                 screen(&app, w, h, now);
             }
         }
-        let (reply, _answer) = std::sync::mpsc::channel();
-        let request = PermissionRequest {
-            title: "t".into(),
-            detail: "d\n".repeat(50),
-            kind: ToolKind::Other,
-        };
-        app.on_event(
-            EngineEvent::Permission {
-                lane: 1,
-                request,
-                reply,
-            },
-            now,
-        );
-        for (w, h) in sizes() {
-            screen(&app, w, h, now);
-        }
     }
 
-    #[test]
-    fn the_status_line_has_the_essentials() {
-        let (mut app, now) = app();
+    fn status_line(app: &App, width: u16) -> String {
+        let text = screen(app, width, 20, Instant::now());
+        text.lines().last().unwrap().trim().to_string()
+    }
+
+    fn report(app: &mut App, lane: u32, window: Option<u64>, now: Instant) {
         let usage = Usage {
-            input_tokens: 12_000,
-            output_tokens: 340,
-            cached_tokens: 0,
-            cost_usd: Some(0.5),
+            input_tokens: 13_700,
+            output_tokens: 2_100,
+            ..Usage::default()
         };
-        agent(&mut app, 0, AgentEvent::Usage { usage }, now);
-        let text = screen(&app, 120, 30, now);
-        let status = text.lines().last().unwrap();
-        for part in [
-            " ask ",
-            "claude:opus",
-            "↑12.0k ↓340",
-            "$0.50",
-            "warung",
-            "/ commands",
-            "Shift+Tab mode",
+        for event in [
+            AgentEvent::Usage { usage },
+            AgentEvent::Context {
+                used: 84_000,
+                window,
+            },
+            AgentEvent::Speed {
+                tokens_per_second: 62.4,
+            },
         ] {
-            assert!(status.contains(part), "{part}: {status}");
+            agent(app, lane, event, now);
         }
-        let text = screen(&app, 50, 20, now);
-        assert!(!text.lines().last().unwrap().contains("commands"));
     }
 
     #[test]
-    fn yolo_is_loud() {
+    fn the_status_line_drops_the_least_important_first() {
         let (mut app, now) = app();
-        app.mode = Mode::Yolo;
-        assert!(screen(&app, 120, 30, now).contains("YOLO: RUNS EVERYTHING WITHOUT ASKING"));
-        assert!(screen(&app, 60, 20, now).contains(" YOLO "));
-        let border = frame(&app, 60, 20, now)[(0, 16)].clone();
-        assert_eq!(border.symbol(), "╭");
-        assert_eq!(border.fg, ERR);
+        assert_eq!(status_line(&app, 100), "Claude Opus 5.6   shop (master)");
+        report(&mut app, 0, Some(200_000), now);
+        let left = "Claude Opus 5.6   shop";
+        for (width, place, facts) in [
+            (
+                100,
+                " (master)",
+                "ctx 42% (84k/200k)  ↑13.7k ↓2.1k  62 tok/s",
+            ),
+            (72, " (master)", "ctx 42% (84k/200k)  ↑13.7k ↓2.1k"),
+            (60, " (master)", "ctx 42% (84k/200k)"),
+            (48, "", "ctx 42% (84k/200k)"),
+            (38, "", "ctx 42%"),
+        ] {
+            let line = status_line(&app, width);
+            assert!(line.starts_with(&format!("{left}{place}  ")), "{line}");
+            assert!(line.ends_with(&format!("  {facts}")), "{line}");
+        }
+        // Too narrow for everything: the context still shows.
+        assert!(status_line(&app, 24).ends_with(" ctx 42%"));
+    }
+
+    #[test]
+    fn the_status_line_follows_the_agent_on_screen() {
+        let (mut app, now) = app();
+        open(&mut app, 1, "Gemini 4 Neon", now);
+        report(&mut app, 1, None, now);
+        assert!(!status_line(&app, 100).contains("ctx"));
+        app.focus = 1;
+        let line = status_line(&app, 100);
+        assert!(line.starts_with("Gemini 4 Neon   shop"), "{line}");
+        assert!(line.contains("  ctx 84k  ↑13.7k"), "{line}");
+    }
+
+    #[test]
+    fn a_new_model_starts_without_numbers() {
+        let (mut app, now) = app();
+        report(&mut app, 0, Some(0), now);
+        assert!(status_line(&app, 100).contains("ctx 84k "));
+        let model = model(ProviderId::Codex, "sol", "GPT-6.2-Sol");
+        app.on_event(EngineEvent::ModelChanged { model }, now);
+        let line = status_line(&app, 100);
+        assert!(line.starts_with("GPT-6.2-Sol   shop"), "{line}");
+        assert!(!line.contains("ctx") && !line.contains("tok/s"), "{line}");
+        // The provider knows its own name best.
+        let name = "GPT-6.2-Sol (high)".into();
+        agent(&mut app, 0, AgentEvent::Model { name }, now);
+        assert!(status_line(&app, 100).starts_with("GPT-6.2-Sol (high)   shop"));
     }
 
     #[test]
@@ -429,7 +478,7 @@ mod tests {
                 .contains("0:03  Esc to stop")
         );
         press(&mut app, KeyCode::Esc, now);
-        assert!(info(&app, now).unwrap().contains("Stopping the crew"));
+        assert!(info(&app, now).unwrap().contains("Stopping"));
     }
 
     #[test]
@@ -444,19 +493,17 @@ mod tests {
     }
 
     #[test]
-    fn completions_float_above_the_composer() {
+    fn completions_sit_above_the_composer() {
         let (mut app, now) = app();
         type_text(&mut app, "/", now);
-        for _ in 0..9 {
-            press(&mut app, KeyCode::Down, now);
-        }
+        press(&mut app, KeyCode::Up, now);
         let text = screen(&app, 80, 24, now);
-        assert!(text.contains("/quit"), "{text}");
+        assert!(text.contains("/deploy"), "{text}");
         assert!(!text.contains("/help"));
     }
 
     #[test]
-    fn the_cursor_follows_the_text_and_hides_behind_a_modal() {
+    fn the_cursor_follows_the_text() {
         let (mut app, now) = app();
         let cursor = |app: &App| {
             let mut terminal =
@@ -465,38 +512,23 @@ mod tests {
             let backend = terminal.backend();
             (backend.cursor_visible(), backend.cursor_position())
         };
-        app.composer.set("halo");
-        assert_eq!(cursor(&app), (true, (8, 17).into()));
+        app.composer.set("text");
+        assert_eq!(cursor(&app), (true, (7, 17).into()));
         app.composer.set("a\nb\nc\nd\ne\nf\ng\nh");
-        assert_eq!(cursor(&app).1, (5, 17).into());
-        let (reply, _answer) = std::sync::mpsc::channel();
-        let request = PermissionRequest {
-            title: "t".into(),
-            detail: "d".into(),
-            kind: ToolKind::Other,
-        };
-        app.on_event(
-            EngineEvent::Permission {
-                lane: 0,
-                request,
-                reply,
-            },
-            now,
-        );
-        assert!(!cursor(&app).0);
+        assert_eq!(cursor(&app).1, (4, 17).into());
     }
 
     #[test]
-    fn the_first_screen_introduces_the_crew() {
+    fn the_first_screen_says_where_you_are() {
         let (app, now) = app();
         let text = screen(&app, 80, 24, now);
         for part in [
-            "kd  KerjainDong",
-            "warung",
-            "mandor     claude:opus",
-            "tukang     antigravity:neon",
+            "kd ",
+            "shop",
+            "Claude Opus 5.6",
+            "full access",
             "! boot warning",
-            "press Enter",
+            "/model switches",
         ] {
             assert!(text.contains(part), "{part}\n{text}");
         }
@@ -505,7 +537,7 @@ mod tests {
     #[test]
     fn a_full_row_in_the_composer_is_not_clipped() {
         let (mut app, now) = app();
-        for (w, h, room) in [(40, 20, 34), (40, 8, 38)] {
+        for (w, h, room) in [(40, 20, 36), (40, 8, 36)] {
             for rows in [1, 2] {
                 app.composer.set(&"#".repeat(room * rows - 1));
                 let text = screen(&app, w, h, now);
@@ -521,7 +553,7 @@ mod tests {
             frame(&app, 120, 30, now)
                 .content
                 .iter()
-                .all(|cell| matches!(cell.bg, BLACK | PURPLE))
+                .all(|cell| cell.bg == Color::Reset)
         );
         app.depth = Depth::Ansi256;
         let rgb = |color| matches!(color, Color::Rgb(..));

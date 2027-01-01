@@ -1,7 +1,11 @@
 use super::*;
 use crate::{git::tests::repo, mcp::server::tests::Client, provider::testing::script};
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::{
+    path::Path,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 /// A session in a sandbox whose vendor CLIs are shell scripts.
 struct Stage {
@@ -12,66 +16,110 @@ struct Stage {
     engine: Option<thread::JoinHandle<()>>,
 }
 
-/// Claude: prints `text` as its answer after running `body`.
+/// Claude as the user's model: answers `text` after running `body`.
 fn claude(body: &str, text: &str) -> String {
     format!(
         r#"echo "$@" >> "$HOME_DIR/claude-args"; read -r prompt; printf '%s\n' "$prompt" >> "$HOME_DIR/claude-prompts"
-echo '{{"type":"system","subtype":"init","session_id":"c-1","model":"opus"}}'
+echo '{{"type":"system","subtype":"init","session_id":"c-1","model":"boss"}}'
 {body}
 total=$(awk 'END{{print NR * 0.25}}' "$HOME_DIR/claude-prompts")
 echo '{{"type":"result","is_error":false,"result":"{text}","usage":{{"input_tokens":1,"output_tokens":2}},"total_cost_usd":'"$total"'}}'"#
     )
 }
 
-/// Codex: runs `body` and answers `text`.
-fn codex(body: &str, text: &str) -> String {
+/// Claude again, for a delegated task: runs `body` and answers `text`.
+fn worker(body: &str, text: &str) -> String {
     format!(
-        r#"cat > "$HOME_DIR/codex-prompt"; echo "$@" > "$HOME_DIR/codex-args"; echo '{{"type":"thread.started","thread_id":"x-1"}}'
+        r#"read -r prompt; printf '%s\n' "$prompt" > "$HOME_DIR/worker-prompt"
+echo '{{"type":"system","subtype":"init","session_id":"w-1","model":"helper"}}'
 {body}
-echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"{text}"}}}}'
-echo '{{"type":"turn.completed","usage":{{}}}}'"#
+echo '{{"type":"result","is_error":false,"result":"{text}","usage":{{"input_tokens":1,"output_tokens":2}}}}'"#
     )
 }
 
+/// Kiro or Antigravity, which speak ACP: runs `body` and answers `text`.
+fn acp(body: &str, text: &str) -> String {
+    format!(
+        r#"while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"session/new"'*) echo '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"sessionId":"a-1","configOptions":[{{"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{{"value":"gemini-4-neon","name":"Gemini 4 Neon"}}]}}]}}}}' ;;
+    *'"session/prompt"'*) printf '%s\n' "$line" > "$HOME_DIR/acp-prompt"
+{body}
+      echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"a-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{text}"}}}}}}}}'
+      echo '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"stopReason":"end_turn"}}}}' ;;
+    *) [ -n "$id" ] && echo '{{"jsonrpc":"2.0","id":'"$id"',"result":{{}}}}' ;;
+  esac
+done"#
+    )
+}
+
+fn model(provider: ProviderId, id: &str, name: &str) -> ModelInfo {
+    ModelInfo {
+        provider,
+        id: id.into(),
+        name: name.into(),
+        about: String::new(),
+        efforts: vec!["low".into(), "high".into()],
+    }
+}
+
+fn boss() -> Choice {
+    Choice {
+        model: model(ProviderId::Claude, "boss", "Claude Boss"),
+        effort: None,
+    }
+}
+
 impl Stage {
-    fn new(claude: &str, codex: &str, mode: Mode, interactive: bool) -> Self {
+    fn new(lead: &str, worker: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::sandbox(root.path());
         repo(&paths.project);
-        Self::in_root(root, claude, codex, mode, interactive, None)
+        models::remember(&paths, &boss()).unwrap();
+        Self::in_root(root, lead, worker, None)
     }
 
-    fn in_root(
-        root: tempfile::TempDir,
-        claude: &str,
-        codex: &str,
-        mode: Mode,
-        interactive: bool,
-        resume: Option<Session>,
-    ) -> Self {
+    fn in_root(root: tempfile::TempDir, lead: &str, worker: &str, resume: Option<Session>) -> Self {
         let paths = Paths::sandbox(root.path());
         let bin = root.path().join("bin");
         let home = format!("HOME_DIR='{}'\n", root.path().display());
-        script(&bin.join("claude"), &format!("{home}{claude}"));
-        script(&bin.join("codex"), &format!("{home}{codex}"));
-        let mut config = Config {
-            mode,
-            ..Config::default()
-        };
-        config.seat("tukang=codex").unwrap();
-        config.seat("pengawas=kiro").unwrap();
+        // One CLI plays both parts, as the real one does.
+        script(
+            &bin.join("claude"),
+            &format!(
+                "{home}case \"$*\" in\n*'--model helper'*)\n{worker}\n;;\n*)\n{lead}\n;;\nesac"
+            ),
+        );
         let setup = Setup {
-            config,
+            config: Config::default(),
             paths,
             path: bin.display().to_string(),
             kd: "/opt/kd".into(),
-            interactive,
+            model: None,
             resume,
         };
         let (sender, events) = mpsc::channel();
         let (actions, inbox) = mpsc::channel();
         let engine = Engine::new(setup, sender).unwrap();
         let shared = Arc::clone(&engine.shared);
+        lock(&shared.offers).extend([
+            (
+                ProviderId::Claude,
+                vec![
+                    boss().model,
+                    model(ProviderId::Claude, "helper", "Claude Helper"),
+                ],
+            ),
+            (
+                ProviderId::Antigravity,
+                vec![model(
+                    ProviderId::Antigravity,
+                    "gemini-4-neon",
+                    "Gemini 4 Neon",
+                )],
+            ),
+        ]);
         Self {
             root,
             shared,
@@ -79,6 +127,21 @@ impl Stage {
             events,
             engine: Some(thread::spawn(move || engine.run(&inbox))),
         }
+    }
+
+    fn install(&self, name: &str, body: &str) {
+        let home = format!("HOME_DIR='{}'\n", self.root.path().display());
+        script(
+            &self.root.path().join("bin").join(name),
+            &format!("{home}{body}"),
+        );
+    }
+
+    fn picked(&self) -> String {
+        self.until(|event| match event {
+            EngineEvent::ModelChanged { model } => Some(model.name.clone()),
+            _ => None,
+        })
     }
 
     fn act(&self, action: UiAction) {
@@ -132,7 +195,7 @@ impl Stage {
     }
 }
 
-/// Keeps the orchestrator busy until the test creates `go`.
+/// Keeps the user's model busy until the test creates `go`.
 const HOLD: &str =
     r#"i=0; while [ ! -e "$HOME_DIR/go" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done"#;
 
@@ -140,11 +203,11 @@ fn release(stage: &Stage) {
     fs::write(stage.root.path().join("go"), "").unwrap();
 }
 
-fn delegate(client: &mut Client, role: &str) -> String {
+fn delegate(client: &mut Client, model: &str) -> String {
     let text = client
         .call(
             "delegate_task",
-            json!({"role": role, "title": "job", "task": "do it"}),
+            json!({"model": model, "title": "job", "task": "do it"}),
         )
         .unwrap();
     serde_json::from_str::<Value>(&text).unwrap()["task_id"]
@@ -159,9 +222,8 @@ fn wait(client: &mut Client, arguments: Value) -> Value {
 
 #[test]
 fn a_prompt_runs_resumes_and_is_remembered() {
-    let stage = Stage::new(&claude("", "beres"), "", Mode::Ask, true);
-    stage
-        .until(|event| matches!(event, EngineEvent::LaneOpened { lane: MANDOR, .. }).then_some(()));
+    let stage = Stage::new(&claude("", "answer"), "");
+    assert_eq!(stage.picked(), "Claude Boss");
     for prompt in ["first", "second"] {
         stage.prompt(prompt);
         assert_eq!(stage.finished(), None);
@@ -175,56 +237,118 @@ fn a_prompt_runs_resumes_and_is_remembered() {
         (
             saved.title.as_str(),
             saved.history.len(),
-            saved.native_id.as_deref()
+            saved.native_id.as_deref(),
+            saved.model.as_ref(),
         ),
-        ("first", 2, Some("c-1"))
+        ("first", 2, Some("c-1"), Some(&boss()))
     );
     // A new kd does not count the old turns again.
-    let stage = Stage::in_root(root, &claude("", "beres"), "", Mode::Ask, true, Some(saved));
+    let stage = Stage::in_root(root, &claude("", "answer"), "", Some(saved));
+    assert!(stage.notice("Resumed").contains("answer"));
     stage.prompt("again");
     stage.finished();
     assert_eq!(stage.read("claude-args").matches("--resume c-1").count(), 2);
     stage.act(UiAction::Show("usage".into()));
     stage.notice("$0.7500");
-    let root = stage.close();
-    let saved = Session::find(&Paths::sandbox(root.path()), None).unwrap();
-    // A later kd continues it, with another provider in the seat: that one gets a briefing.
-    let stage = Stage::in_root(
-        root,
-        "exit 1",
-        &codex("", "lanjut"),
-        Mode::Ask,
-        true,
-        Some(saved),
-    );
-    assert!(stage.notice("Resumed").contains("beres"));
-    stage.act(UiAction::SetCrew("mandor=codex".into()));
+    stage.close();
+}
+
+#[test]
+fn another_model_takes_over_the_conversation() {
+    let stage = Stage::new(&claude("", "answer"), &claude("", "helped"));
+    stage.install("agy", &acp("", "continued"));
+    assert_eq!(stage.picked(), "Claude Boss");
+    stage.prompt("first");
+    stage.finished();
+    // The same provider continues its own session.
+    stage.act(UiAction::SetModel("claude:helper/high".into()));
+    assert_eq!(stage.picked(), "Claude Helper");
+    stage.prompt("second");
+    assert_eq!(stage.finished(), None);
+    let args = stage.read("claude-args");
+    let last = args.rsplit("--input-format").next().unwrap();
+    for part in ["--model helper", "--effort high", "--resume c-1"] {
+        assert!(last.contains(part), "{part} in {last}");
+    }
+    // Another one gets a briefing.
+    stage.act(UiAction::SetModel("neon".into()));
+    assert_eq!(stage.picked(), "Gemini 4 Neon");
     stage.prompt("third");
     assert_eq!(stage.finished(), None);
-    let prompt = stage.read("codex-prompt");
+    let prompt = stage.read("acp-prompt");
     assert!(
-        prompt.contains("User: first")
-            && prompt.contains("third")
-            && prompt.contains("orchestrator")
+        prompt.contains("User: first") && prompt.contains("third"),
+        "{prompt}"
     );
+    // A pick that fails changes nothing.
+    for (wanted, part) in [
+        ("llama", "no model like `llama`"),
+        ("claude:boss/ultra", "It takes: low, high"),
+        (":", "no model like"),
+        ("/high", "say which model"),
+    ] {
+        stage.act(UiAction::SetModel(wanted.into()));
+        stage.notice(part);
+    }
+    let paths = stage.shared.paths.clone();
+    assert_eq!(models::last(&paths).unwrap().model.name, "Gemini 4 Neon");
+    // The user may know a model that the list leaves out.
+    stage.act(UiAction::SetModel("claude:boss-2".into()));
+    assert_eq!(stage.picked(), "boss-2");
+    stage.close();
+}
+
+#[test]
+fn nothing_runs_before_a_model_is_picked() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::sandbox(root.path());
+    repo(&paths.project);
+    let stage = Stage::in_root(root, &claude("", "answer"), "", None);
+    stage.prompt("hi");
+    assert!(stage.finished().unwrap().contains("Pick a model first"));
+    stage.act(UiAction::SetModel("claude".into()));
+    assert_eq!(stage.picked(), "Claude Boss");
+    stage.prompt("hi");
+    assert_eq!(stage.finished(), None);
+    stage.close();
+}
+
+#[test]
+fn every_provider_says_what_it_offers() {
+    let stage = Stage::new("exit 1", "");
+    stage.act(UiAction::ListModels);
+    let mut waiting = ProviderId::ALL.to_vec();
+    while !waiting.is_empty() {
+        let (provider, problem) = stage.until(|event| match event {
+            EngineEvent::Models {
+                provider, problem, ..
+            } => Some((*provider, problem.clone())),
+            _ => None,
+        });
+        assert!(problem.is_some(), "{provider}");
+        waiting.retain(|id| *id != provider);
+    }
+    // What a provider no longer offers is forgotten.
+    assert!(lock(&stage.shared.offers).is_empty());
     stage.close();
 }
 
 #[test]
 fn workers_deliver_patches_that_the_lead_applies() {
-    let worker = codex(
+    let helper = worker(
         r#"echo built > made.txt; echo changed > a.txt; pwd > "$HOME_DIR/cwd""#,
         "built it",
     );
-    let stage = Stage::new(&claude(HOLD, "ok"), &worker, Mode::Edits, true);
+    let stage = Stage::new(&claude(HOLD, "ok"), &helper);
     stage.prompt("go");
     let mut lead = stage.client("lead");
-    let crew = lead.call("crew", json!({})).unwrap();
+    let offers = lead.call("list_models", json!({})).unwrap();
     assert!(
-        crew.contains(r#""available":true"#) && crew.contains("not installed"),
-        "{crew}"
+        offers.contains(r#""model":"antigravity:gemini-4-neon""#)
+            && offers.contains("not installed"),
+        "{offers}"
     );
-    let id = delegate(&mut lead, "worker");
+    let id = delegate(&mut lead, "helper");
     let result = wait(&mut lead, json!({"task_ids": [id]}));
     let task = &result["tasks"][0];
     assert_eq!(
@@ -267,15 +391,10 @@ fn workers_deliver_patches_that_the_lead_applies() {
 
 #[test]
 fn a_patch_that_no_longer_fits_points_at_its_branch() {
-    let stage = Stage::new(
-        &claude(HOLD, "ok"),
-        &codex("echo theirs > a.txt", "x"),
-        Mode::Yolo,
-        true,
-    );
+    let stage = Stage::new(&claude(HOLD, "ok"), &worker("echo theirs > a.txt", "x"));
     stage.prompt("go");
     let mut lead = stage.client("lead");
-    let id = delegate(&mut lead, "tukang");
+    let id = delegate(&mut lead, "claude helper");
     wait(&mut lead, json!({}));
     fs::write(stage.shared.paths.project.join("a.txt"), "ours\n").unwrap();
     let error = lead.call("task_apply", json!({"task_id": id})).unwrap_err();
@@ -285,59 +404,24 @@ fn a_patch_that_no_longer_fits_points_at_its_branch() {
     let session = lock(&stage.shared.session).clone();
     // The next kd on this session starts numbering after the work that is still on that branch.
     let root = stage.close();
-    let stage = Stage::in_root(root, "", "", Mode::Ask, true, Some(session));
+    let stage = Stage::in_root(root, "", "", Some(session));
     assert_eq!(stage.shared.next_lane.load(Ordering::SeqCst), 2);
     stage.close();
 }
 
 #[test]
-fn applying_asks_in_ask_mode() {
-    let stage = Stage::new(
-        &claude(HOLD, "ok"),
-        &codex("echo x > made.txt", "x"),
-        Mode::Ask,
-        true,
-    );
-    stage.prompt("go");
-    let mut lead = stage.client("lead");
-    let id = delegate(&mut lead, "tukang");
-    wait(&mut lead, json!({}));
-    assert!(
-        stage.read("codex-args").contains("workspace-write"),
-        "a worktree is free to edit"
-    );
-    for (answer, worked) in [(Decision::Deny, false), (Decision::Once, true)] {
-        lead.send(
-            "tools/call",
-            json!({"name": "task_apply", "arguments": {"task_id": id}}),
-        );
-        stage.until(|event| match event {
-            EngineEvent::Permission { request, reply, .. } => {
-                assert!(request.detail.ends_with("made.txt"));
-                reply.send(answer).unwrap();
-                Some(())
-            }
-            _ => None,
-        });
-        assert_eq!(lead.read()["result"]["isError"], !worked);
-    }
-    release(&stage);
-    stage.close();
-}
-
-#[test]
 fn finished_workers_wake_the_lead() {
-    // The orchestrator ends its turn right after delegating. The engine waits and calls it again.
+    // The model ends its turn right after delegating. The engine waits and calls it again.
     let lead = claude(&format!(r#"[ -e "$HOME_DIR/go" ] || {{ {HOLD}; }}"#), "ok");
-    let stage = Stage::new(&lead, &codex("sleep 0.3", "late result"), Mode::Plan, true);
+    let stage = Stage::new(&lead, &worker("sleep 0.3", "late result"));
     stage.prompt("go");
-    delegate(&mut stage.client("lead"), "tukang");
+    delegate(&mut stage.client("lead"), "claude:helper");
     release(&stage);
     assert_eq!(stage.finished(), None);
     let prompts = stage.read("claude-prompts");
     assert_eq!(prompts.lines().count(), 2, "{prompts}");
     assert!(prompts.contains("late result"));
-    assert!(stage.read("codex-args").contains("read-only"));
+    assert!(stage.read("worker-prompt").contains("do it"));
     stage.close();
 }
 
@@ -345,35 +429,32 @@ fn finished_workers_wake_the_lead() {
 fn workers_queue_fail_and_stop() {
     let stage = Stage::new(
         &claude("read -r interrupt", "ok"),
-        &codex(r#"echo half > made.txt; sleep 30"#, "never"),
-        Mode::Yolo,
-        true,
+        &worker(r#"echo half > made.txt; read -r interrupt"#, "never"),
     );
     lock(&stage.shared.config).max_parallel = 1;
     stage.prompt("go");
     let mut lead = stage.client("lead");
     for (arguments, part) in [
         (
-            json!({"role": "nobody", "title": "x", "task": "x"}),
-            "Pick one of: pengawas, seniman, tukang",
+            json!({"model": "llama", "title": "x", "task": "x"}),
+            "no model like `llama`",
         ),
         (
-            json!({"role": "mandor", "title": "x", "task": "x"}),
-            "no crew member",
-        ),
-        (
-            json!({"role": "tukang", "title": " ", "task": "x"}),
+            json!({"model": "helper", "title": " ", "task": "x"}),
             "`title` is required",
         ),
         (
-            json!({"role": "pengawas", "title": "x", "task": "x"}),
+            json!({"model": "kiro", "title": "x", "task": "x"}),
             "not installed",
         ),
     ] {
         let error = lead.call("delegate_task", arguments).unwrap_err();
         assert!(error.contains(part), "{error}");
     }
-    let (first, second) = (delegate(&mut lead, "tukang"), delegate(&mut lead, "tukang"));
+    let (first, second) = (
+        delegate(&mut lead, "claude helper"),
+        delegate(&mut lead, "claude helper"),
+    );
     thread::sleep(Duration::from_millis(500));
     let states = wait(&mut lead, json!({"timeout_seconds": 1}));
     assert_eq!(
@@ -397,7 +478,7 @@ fn workers_queue_fail_and_stop() {
         "cancelled"
     );
     stage.act(UiAction::Prompt("too early".into()));
-    stage.notice("still working");
+    stage.notice("Still working");
     let start = Instant::now();
     stage.act(UiAction::Cancel);
     stage.finished();
@@ -410,7 +491,7 @@ fn workers_queue_fail_and_stop() {
     assert!(
         lead.call(
             "delegate_task",
-            json!({"role": "tukang", "title": "x", "task": "x"})
+            json!({"model": "helper", "title": "x", "task": "x"})
         )
         .unwrap_err()
         .contains("stopped")
@@ -418,17 +499,17 @@ fn workers_queue_fail_and_stop() {
     stage.close();
 }
 
-fn task_status(task: &crew::Task) -> Value {
+fn task_status(task: &workers::Task) -> Value {
     task.view()["status"].clone()
 }
 
 #[test]
 fn failed_workers_say_why_and_keep_partial_work() {
-    let body = r#"cat >/dev/null; echo half > made.txt; echo '{"type":"turn.failed","error":{"message":"no quota"}}'"#;
-    let stage = Stage::new(&claude(HOLD, "ok"), body, Mode::Yolo, true);
+    let body = r#"read -r prompt; echo half > made.txt; echo '{"type":"result","is_error":true,"result":"no quota"}'"#;
+    let stage = Stage::new(&claude(HOLD, "ok"), body);
     stage.prompt("go");
     let mut lead = stage.client("lead");
-    delegate(&mut lead, "tukang");
+    delegate(&mut lead, "claude helper");
     let result = wait(&mut lead, json!({}));
     let report = result["tasks"][0]["report"].as_str().unwrap();
     assert_eq!(result["tasks"][0]["status"], "failed");
@@ -441,23 +522,14 @@ fn failed_workers_say_why_and_keep_partial_work() {
 }
 
 #[test]
-fn the_artist_puts_images_in_the_project() {
-    let home =
-        r#"d="$HOME_DIR/home/.codex/generated_images/x-1"; mkdir -p "$d"; echo png > "$d/cat.png""#;
-    let stage = Stage::new(&claude(HOLD, "ok"), &codex(home, "a cat"), Mode::Ask, true);
-    stage.prompt("go");
-    let mut lead = stage.client("lead");
-    let id = delegate(&mut lead, "artist");
-    let image = wait(&mut lead, json!({}))["tasks"][0]["images"][0]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(image.ends_with(&format!(".kd/assets/{id}/cat.png")) && Path::new(&image).exists());
-    release(&stage);
-    stage.finished();
-    stage.close();
+fn generated_images_land_in_the_project() {
+    let stage = Stage::new("", "");
+    let image = stage.root.path().join("cat.png");
+    fs::write(&image, "png").unwrap();
+    let kept = stage.shared.keep_images(&[image], "t1");
+    assert!(kept[0].ends_with(".kd/assets/t1/cat.png") && kept[0].exists());
+    fs::remove_dir_all(stage.shared.paths.project.join(".kd")).unwrap();
     // A hostile `.kd` link is not followed.
-    let stage = Stage::new("", "", Mode::Ask, true);
     std::os::unix::fs::symlink("/tmp", stage.shared.paths.project.join(".kd")).unwrap();
     assert!(
         stage
@@ -487,30 +559,38 @@ fn skills_reach_everyone() {
         "---\nname: ship\ndescription: Ships it.\n---\nRun the release.\n",
     )
     .unwrap();
-    let stage = Stage::in_root(root, &claude("", "ok"), "", Mode::Ask, true, None);
-    let mut crew = stage.client("crew");
+    let stage = Stage::in_root(root, &claude("", "ok"), "", None);
+    stage.act(UiAction::SetModel("boss".into()));
+    let mut helper = stage.client("worker");
     assert!(
-        crew.call("list_skills", json!({}))
+        helper
+            .call("list_skills", json!({}))
             .unwrap()
             .contains("ship")
     );
     assert!(
-        crew.call("use_skill", json!({"name": "ship"}))
+        helper
+            .call("use_skill", json!({"name": "ship"}))
             .unwrap()
             .contains("Run the release.")
     );
     assert!(
-        crew.call("use_skill", json!({"name": "x"}))
+        helper
+            .call("use_skill", json!({"name": "x"}))
             .unwrap_err()
             .contains("list_skills")
     );
     assert!(
-        crew.call("delegate_task", json!({}))
+        helper
+            .call("delegate_task", json!({}))
             .unwrap_err()
             .contains("no tool")
     );
-    crew.send("tools/list", json!({}));
-    assert_eq!(crew.read()["result"]["tools"].as_array().unwrap().len(), 2);
+    helper.send("tools/list", json!({}));
+    assert_eq!(
+        helper.read()["result"]["tools"].as_array().unwrap().len(),
+        2
+    );
     let mut lead = stage.client("lead");
     lead.send("tools/list", json!({}));
     assert_eq!(lead.read()["result"]["tools"].as_array().unwrap().len(), 7);
@@ -531,21 +611,8 @@ fn skills_reach_everyone() {
 
 #[test]
 fn settings_change_during_a_session() {
-    let stage = Stage::new(&claude("", "ok"), "", Mode::Ask, true);
-    stage.act(UiAction::SetMode(Mode::Plan));
-    stage.until(|event| {
-        matches!(event, EngineEvent::ModeChanged { mode: Mode::Plan }).then_some(())
-    });
-    stage.act(UiAction::SetCrew("tukang=kiro".into()));
-    let crew = stage.until(|event| match event {
-        EngineEvent::CrewChanged { crew } => Some(crew.clone()),
-        _ => None,
-    });
-    assert!(crew.contains(&("tukang".into(), "kiro".into())));
-    stage.act(UiAction::SetCrew("nonsense".into()));
-    stage.notice("role=provider");
+    let stage = Stage::new(&claude("", "ok"), "");
     for (what, part) in [
-        ("crew", "tukang = kiro"),
         ("mcp", "No MCP"),
         ("skills", "No skills"),
         ("diff", "No changes"),
@@ -574,7 +641,7 @@ fn a_broken_lead_is_replaced_next_time() {
 {}"#,
         claude("", "ok")
     );
-    let stage = Stage::new(&flaky, "", Mode::Ask, true);
+    let stage = Stage::new(&flaky, "");
     stage.prompt("a");
     assert!(stage.finished().unwrap().contains("bad"));
     stage.prompt("b");
@@ -583,136 +650,35 @@ fn a_broken_lead_is_replaced_next_time() {
 }
 
 #[test]
-fn grants_cover_what_was_asked_and_no_more() {
-    let stage = Stage::new("", "", Mode::Ask, true);
-    let host = LaneHost {
-        shared: Arc::clone(&stage.shared),
-        lane: 3,
-        cancel: Cancel::default(),
+fn two_vendors_work_one_session_at_the_same_time() {
+    // Each finishes only after the other one started.
+    let meet = |mine: &str, other: &str| {
+        format!(
+            r#"touch "$HOME_DIR/{mine}"; echo x > {mine}.rs; i=0; while [ ! -e "$HOME_DIR/{other}" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done"#
+        )
     };
-    let project = stage.shared.paths.project.display().to_string();
-    let request = |kind, title: &str, detail: &str| PermissionRequest {
-        title: title.into(),
-        detail: detail.into(),
-        kind,
-    };
-    let ask = |request: PermissionRequest, answer| {
-        thread::scope(|scope| {
-            let asked = scope.spawn(|| host.ask(request));
-            stage.until(|event| match event {
-                EngineEvent::Permission { lane: 3, reply, .. } => {
-                    reply.send(answer).unwrap();
-                    Some(())
-                }
-                _ => None,
-            });
-            asked.join().unwrap()
-        })
-    };
-    assert_eq!(
-        ask(request(ToolKind::Execute, "Bash", "ls"), Decision::Session),
-        Decision::Session
+    let stage = Stage::new(
+        &claude(HOLD, "ok"),
+        &worker(&meet("one", "two"), "first part"),
     );
-    assert_eq!(
-        host.ask(request(ToolKind::Execute, "Bash", "ls")),
-        Decision::Once
-    );
-    assert_eq!(
-        ask(
-            request(ToolKind::Execute, "Bash", "rm -rf ."),
-            Decision::Deny
-        ),
-        Decision::Deny
-    );
-    ask(
-        request(ToolKind::Edit, "Write", &format!("{project}/a.txt")),
-        Decision::Session,
-    );
-    assert_eq!(
-        host.ask(request(ToolKind::Edit, "Edit", &format!("{project}/b.txt"))),
-        Decision::Once
-    );
-    assert_eq!(
-        ask(
-            request(ToolKind::Edit, "Write", "/etc/passwd"),
-            Decision::Session
-        ),
-        Decision::Session
-    );
-    assert_eq!(
-        ask(
-            request(ToolKind::Edit, "Write", "/etc/passwd"),
-            Decision::Deny
-        ),
-        Decision::Deny
-    );
-    host.cancel.cancel();
-    assert_eq!(
-        host.ask(request(ToolKind::Other, "web", "x")),
-        Decision::Deny
-    );
-    stage.close();
-}
-
-#[test]
-fn nobody_home_means_no() {
-    let stage = Stage::new("", "", Mode::Ask, false);
-    let host = LaneHost {
-        shared: Arc::clone(&stage.shared),
-        lane: 1,
-        cancel: Cancel::default(),
-    };
-    let request = PermissionRequest {
-        title: "Bash".into(),
-        detail: "ls".into(),
-        kind: ToolKind::Execute,
-    };
-    assert_eq!(host.ask(request), Decision::Deny);
-    stage.close();
-}
-
-#[test]
-fn three_vendors_work_one_session_at_the_same_time() {
-    let image = r#"d="$HOME_DIR/home/.codex/generated_images/x-1"; mkdir -p "$d"; echo png > "$d/hero.png"
-i=0; while [ ! -e "$HOME_DIR/built" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done"#;
-    let stage = Stage::new(&claude(HOLD, "ok"), &codex(image, "drawn"), Mode::Ask, true);
-    // Antigravity answers in ACP. The artist finishes only after it built something.
-    script(
-        &stage.root.path().join("bin/agy"),
-        &format!(
-            r#"ok() {{ read -r line; printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$1" "$2"; }}
-ok 1 '{{"authMethods":[{{"id":"oauth-personal"}}]}}'
-ok 2 '{{}}'
-ok 3 '{{"sessionId":"a-1","configOptions":[{{"id":"model","category":"model","currentValue":"gemini-neon","options":[{{"value":"gemini-neon","name":"Neon"}}]}}]}}'
-id=4; read -r line
-while case "$line" in *'"session/prompt"'*) false ;; esac; do
-  printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"; id=$((id+1)); read -r line || exit 1
-done
-echo login > login.rs; touch '{home}/built'
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"a-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"built"}}}}}}}}'
-printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
-read -r end"#,
-            home = stage.root.path().display()
-        ),
-    );
-    stage.act(UiAction::SetCrew("tukang=antigravity:neon".into()));
-    stage.until(|event| matches!(event, EngineEvent::CrewChanged { .. }).then_some(()));
-    stage.prompt("a login page with a hero image");
+    stage.install("agy", &acp(&meet("two", "one"), "second part"));
+    stage.prompt("you are the orchestrator");
     let mut lead = stage.client("lead");
-    let (artist, builder) = (
-        delegate(&mut lead, "seniman"),
-        delegate(&mut lead, "tukang"),
-    );
-    let built = wait(&mut lead, json!({"task_ids": [builder]}))["tasks"][0].clone();
-    let drawn = wait(&mut lead, json!({"task_ids": [artist]}))["tasks"][0].clone();
-    assert_eq!(
-        (&built["status"], &built["report"]),
-        (&json!("done"), &json!("built")),
-        "{built}"
-    );
-    assert!(built["changes"].as_str().unwrap().contains("login.rs"));
-    assert_eq!(drawn["status"], "done", "{drawn}");
-    assert!(drawn["images"][0].as_str().unwrap().ends_with("hero.png"));
+    let tasks = [
+        (delegate(&mut lead, "helper"), "first part", "one.rs"),
+        (delegate(&mut lead, "gemini neon"), "second part", "two.rs"),
+    ];
+    for (id, report, file) in tasks {
+        let task = wait(&mut lead, json!({"task_ids": [id]}))["tasks"][0].clone();
+        assert_eq!(
+            (&task["status"], &task["report"]),
+            (&json!("done"), &json!(report)),
+            "{task}"
+        );
+        assert!(task["changes"].as_str().unwrap().contains(file));
+        lead.call("task_apply", json!({"task_id": id})).unwrap();
+        assert!(stage.shared.paths.project.join(file).exists());
+    }
     release(&stage);
     assert_eq!(stage.finished(), None);
     stage.close();

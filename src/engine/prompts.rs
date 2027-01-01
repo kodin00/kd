@@ -1,34 +1,21 @@
-//! The standing instructions kd gives to each seat.
+//! The standing instructions kd gives to a model.
 
-use crate::{
-    config::{Config, LEAD, Role},
-    skills::{self, Skill},
-};
+use crate::skills::{self, Skill};
 
-/// For the orchestrator.
+/// For the model the user talks to.
 #[must_use]
-pub fn lead(config: &Config, skills: &[Skill], read_agents_md: bool) -> String {
-    let crew: Vec<_> = config
-        .crew
-        .iter()
-        .filter(|(name, _)| name.as_str() != LEAD)
-        .map(|(name, role)| format!("- {name} ({}): {}", role.spec(), role.about))
-        .collect();
-    let mut text = format!(
-        "You are the orchestrator of a kd session. kd runs coding agents from different vendors side by side. \
-You talk to the user. The crew below works for you through the `kd` MCP tools.
+pub fn lead(skills: &[Skill], read_agents_md: bool) -> String {
+    let mut text = String::from(
+        "You are running inside kd, a terminal program that can also run models of other vendors. \
+Work with the user as you normally would, and do the work yourself.
 
-Crew:
-{}
-
-How to work with the crew:
-- Do small things yourself. Delegate work that is well scoped, that can run in parallel, or that fits a crew member better than you, such as image assets.
+Delegate only when the user asks for it, for example \"you are the orchestrator\" or \"let model X do this\". Then use the `kd` MCP tools:
+- `list_models` shows the models there are. Use the one the user named. If it is not available, say so. Do not silently switch to another one.
 - `delegate_task` returns at once. Start independent tasks together, then call `task_wait`. Do not poll, and do not do a delegated task yourself meanwhile.
-- A crew member sees only the `task` text. Put in the goal, the files, the constraints and how to verify. Never put secrets in it.
-- Members marked as isolated work in a private copy of the project that includes uncommitted edits. Nothing reaches the project until you call `task_apply`. Read the report first, and split parallel tasks so that they do not touch the same lines.
-- For another vendor's model, always use `delegate_task`. If a member is not available, tell the user. Do not silently switch to another one.
+- The other model sees only the `task` text. Put in the goal, the files, the constraints and how to verify. Never put secrets in it.
+- In a git repository every task runs in a private copy of the project that includes uncommitted edits. Nothing reaches the project until you call `task_apply`. Read the report first, and split parallel tasks so that they do not touch the same lines.
+- Images that a model generates are saved in the project under `.kd/assets`, and the report names them.
 - Check the combined result before you call it done.",
-        crew.join("\n")
     );
     if read_agents_md {
         text.push_str("\n\nRead AGENTS.md in the project root before you start and follow it.");
@@ -36,18 +23,18 @@ How to work with the crew:
     with_skills(text, skills)
 }
 
-/// For a crew member.
+/// For a model that got a task from another one.
 #[must_use]
-pub fn worker(name: &str, role: &Role, skills: &[Skill], isolated: bool) -> String {
+pub fn worker(skills: &[Skill], isolated: bool) -> String {
     let place = if isolated {
-        "You work in a private git worktree. Only files inside the current directory count. Do not commit, push or switch branches; kd collects your changes."
+        "You work in a private git worktree. Only files inside the current directory count, so do not change anything outside it. Do not commit, push or switch branches; kd collects your changes."
     } else {
         "You share the project directory with others. Do not commit, push or switch branches."
     };
     let text = format!(
-        "You are `{name}`, a crew member in a kd session. An orchestrator gave you one task and sees only your final reply. \
-You cannot ask it questions. {place}\n\n{}",
-        role.prompt
+        "Another model gave you this task through kd, and it sees only your final reply. You cannot ask it questions. {place}\n\n\
+Do exactly the task you were given, and verify it. Report what changed, what you verified and what is left. \
+When the task is to make an image, use your built-in image generation tool unless it says otherwise."
     );
     with_skills(text, skills)
 }
@@ -68,7 +55,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_lead_knows_its_crew_and_skills() {
+    fn the_lead_delegates_only_when_asked() {
         let skill = Skill {
             name: "deploy".into(),
             description: "Ships it.".into(),
@@ -76,24 +63,22 @@ mod tests {
             source: "claude".into(),
             manual: false,
         };
-        let text = lead(&Config::default(), &[skill], true);
+        let text = lead(&[skill], true);
         for part in [
-            "tukang (antigravity:neon)",
-            "seniman (codex)",
+            "only when the user asks",
+            "list_models",
+            "task_apply",
             "deploy",
             "AGENTS.md",
-            "task_apply",
         ] {
             assert!(text.contains(part), "{part}");
         }
-        assert!(!text.contains("- mandor"));
-        assert!(!lead(&Config::default(), &[], false).contains("use_skill"));
+        assert!(!lead(&[], false).contains("use_skill"));
     }
 
     #[test]
     fn workers_know_where_they_are() {
-        let role = &Config::default().crew["tukang"];
-        assert!(worker("tukang", role, &[], true).contains("private git worktree"));
-        assert!(worker("tukang", role, &[], false).contains("share the project"));
+        assert!(worker(&[], true).contains("private git worktree"));
+        assert!(worker(&[], false).contains("share the project"));
     }
 }

@@ -60,7 +60,7 @@ esac
 
 types='feat|fix|perf|refactor|docs|test|build|ci|chore|style|revert'
 printf '%s\n' "$subject" | grep -qE "^($types)(\([a-z0-9][a-z0-9._/-]*\))?!?: [^[:space:]].*\$" ||
-    reject "use a Conventional Commit subject, for example \"feat(tui): show the crew\"" "$subject"
+    reject "use a Conventional Commit subject, for example \"feat(tui): show the model\"" "$subject"
 
 [ "${#subject}" -le 100 ] || reject "keep the subject within 100 characters" "$subject"
 

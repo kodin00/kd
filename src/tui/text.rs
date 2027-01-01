@@ -52,23 +52,6 @@ pub fn one_line(text: &str) -> String {
     clean(text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Spells out everything [`clean`] would drop. For text the user has to judge before saying yes.
-#[must_use]
-pub fn reveal(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.replace("\r\n", "\n").chars() {
-        match c {
-            '\n' => out.push(c),
-            '\t' => out.push_str("    "),
-            c if hidden(c) || matches!(c, '\u{200c}' | '\u{200d}') => {
-                out.push_str(&format!("<U+{:04X}>", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Characters that are invisible or reorder what is around them.
 fn hidden(c: char) -> bool {
     c.is_control()
@@ -163,9 +146,15 @@ pub fn clock(time: Duration) -> String {
 pub fn count(n: u64) -> String {
     match n {
         0..1_000 => n.to_string(),
-        1_000..999_950 => format!("{:.1}k", n as f64 / 1e3),
-        _ => format!("{:.1}M", n as f64 / 1e6),
+        1_000..999_950 => short(n as f64 / 1e3, "k"),
+        _ => short(n as f64 / 1e6, "M"),
     }
+}
+
+/// One decimal, unless it is a zero.
+fn short(n: f64, unit: &str) -> String {
+    let text = format!("{n:.1}");
+    format!("{}{unit}", text.strip_suffix(".0").unwrap_or(&text))
 }
 
 /// How [`wrap`] folds.
@@ -288,7 +277,7 @@ mod tests {
             ("dangling \x1b", "dangling "),
             ("\x1b]never closed\nnext", "never closed\nnext"),
             ("\x1b[31", ""),
-            ("sepeda 🚲 é", "sepeda 🚲 é"),
+            ("bike 🚲 é", "bike 🚲 é"),
         ] {
             let got = clean(raw);
             assert_eq!(got, want, "{raw:?}");
@@ -309,17 +298,9 @@ mod tests {
     }
 
     #[test]
-    fn reveal_hides_nothing() {
-        assert_eq!(
-            reveal("rm\x1b[2K -rf\u{202e}\u{200d}\r\n\tx\r"),
-            "rm<U+001B>[2K -rf<U+202E><U+200D>\n    x<U+000D>"
-        );
-    }
-
-    #[test]
     fn words_fold_at_spaces() {
-        assert_eq!(folded("gas pol aja", 7, Fold::Words), ["gas pol", "aja"]);
-        assert_eq!(folded("gas polaja", 7, Fold::Words), ["gas ", "polaja"]);
+        assert_eq!(folded("one two six", 7, Fold::Words), ["one two", "six"]);
+        assert_eq!(folded("one twosix", 7, Fold::Words), ["one ", "twosix"]);
         assert_eq!(folded("abcdefgh", 3, Fold::Words), ["abc", "def", "gh"]);
         assert_eq!(folded("", 3, Fold::Words), [""]);
     }
@@ -358,8 +339,8 @@ mod tests {
 
     #[test]
     fn truncation_marks_the_cut() {
-        assert_eq!(truncate("kerjain", 7), "kerjain");
-        assert_eq!(truncate("kerjain", 4), "ker…");
+        assert_eq!(truncate("working", 7), "working");
+        assert_eq!(truncate("working", 4), "wor…");
         assert_eq!(truncate("日本語", 4), "日…");
         assert_eq!(truncate("x", 0), "");
     }
@@ -373,7 +354,7 @@ mod tests {
         );
         assert_eq!(
             [950, 12_345, 999_999, 4_500_000].map(count),
-            ["950", "12.3k", "1.0M", "4.5M"]
+            ["950", "12.3k", "1M", "4.5M"]
         );
     }
 

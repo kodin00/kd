@@ -8,19 +8,20 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
+    widgets::{Clear, Widget},
 };
 
 use super::{
-    crew::verdict,
+    agents::verdict,
     markdown,
     state::{App, CacheKey, Entry, Item, Lane, Scroll},
     text::{Fold, clean, clock, one_line, put, truncate, width, wrap},
-    theme::{ERR, FG, LILAC, MUTED, OK, bold, ink, selected},
+    theme::{ERR, FG, MUTED, OK, PURPLE, bold, ink},
 };
 
 /// Prose wider than this is hard to read.
 const MAX_WIDTH: usize = 110;
-/// Lines of a worker's report shown in the mandor's transcript.
+/// Lines of a worker's report shown in the main transcript.
 const MAX_REPORT: usize = 12;
 /// The column of marks.
 const INDENT: &str = "  ";
@@ -60,14 +61,10 @@ pub fn draw(app: &App, lane: &Lane, area: Rect, buf: &mut Buffer) {
     let below = max_top - top;
     if below > 0 {
         let text = format!(" ↓ {below} more, End to follow ");
-        let x = area.right().saturating_sub(width(&text) as u16);
-        put(
-            buf,
-            area,
-            x.max(area.x),
-            area.bottom().saturating_sub(1),
-            &Line::styled(text, selected()),
-        );
+        let size = (width(&text) as u16).min(area.width);
+        let at = Rect::new(area.right() - size, area.bottom() - 1, size, 1);
+        Clear.render(at, buf);
+        put(buf, at, at.x, at.y, &Line::styled(text, ink(PURPLE)));
     }
 }
 
@@ -98,7 +95,7 @@ fn fold(item: &Item, key: CacheKey) -> Vec<Line<'static>> {
     let width = key.width;
     let blank = || Span::raw(INDENT);
     match item {
-        Item::User(text) => marked(Span::styled("❯ ", bold(LILAC)), text, bold(FG), width),
+        Item::User(text) => marked(Span::styled("❯ ", bold(PURPLE)), text, bold(FG), width),
         Item::Text(text) => prose(text, width),
         Item::Thought(text) => {
             let style = ink(MUTED).add_modifier(Modifier::ITALIC);
@@ -113,7 +110,7 @@ fn fold(item: &Item, key: CacheKey) -> Vec<Line<'static>> {
             name, detail, ok, ..
         } => {
             let mark = match ok {
-                None => Span::styled("● ", ink(LILAC)),
+                None => Span::styled("● ", ink(PURPLE)),
                 Some(true) => Span::styled("✓ ", ink(OK)),
                 Some(false) => Span::styled("✗ ", ink(ERR)),
             };
@@ -137,26 +134,25 @@ fn fold(item: &Item, key: CacheKey) -> Vec<Line<'static>> {
         ),
         Item::Notice(text) => notice(text, width),
         Item::Error(text) => marked(Span::styled("✗ ", bold(ERR)), &clean(text), ink(ERR), width),
-        Item::Sent { role, seat, title } => wrap(
+        Item::Sent { name, title } => wrap(
             &[
-                Span::styled(format!("{role}  "), bold(FG)),
+                Span::styled(format!("{name}  "), bold(FG)),
                 Span::styled(title.clone(), ink(FG)),
-                Span::styled(format!("  {seat}"), ink(MUTED)),
             ],
             width,
-            &[Span::styled("→ ", ink(LILAC))],
+            &[Span::styled("→ ", ink(PURPLE))],
             &[blank()],
             Fold::Words,
         ),
         Item::Back {
-            role,
+            name,
             status,
             took,
             summary,
         } => {
             let mut lines = vec![Line::from(vec![
                 verdict(*status),
-                Span::styled(format!(" {role}"), bold(FG)),
+                Span::styled(format!(" {name}"), bold(FG)),
                 Span::styled(format!("  {}", clock(*took)), ink(MUTED)),
             ])];
             let mut report = prose(summary, width);
@@ -278,7 +274,7 @@ mod tests {
         ] {
             agent(&mut app, 0, event, now);
         }
-        open(&mut app, 1, "tukang", now);
+        open(&mut app, 1, "Gemini 4 Neon", now);
         close(&mut app, 1, LaneStatus::Done, now + secs(3));
         let view = screen(&app, 90, 50, now);
         let mut from = 0;
@@ -293,8 +289,8 @@ mod tests {
             "  Done",
             "  all good",
             "  Image  out/a.png",
-            "→ tukang  the job  antigravity:m1",
-            "✓ tukang  0:03",
+            "→ Gemini 4 Neon  the job",
+            "✓ Gemini 4 Neon  0:03",
             "  the report",
         ] {
             let at = view[from..].find(part);
@@ -331,13 +327,13 @@ mod tests {
     #[test]
     fn a_worker_has_its_own_transcript() {
         let (mut app, now) = app();
-        open(&mut app, 1, "tukang", now);
+        open(&mut app, 1, "Gemini 4 Neon", now);
         agent(&mut app, 1, text("only here"), now);
         assert!(!screen(&app, 80, 24, now).contains("  only here\n"));
         press(&mut app, KeyCode::Tab, now);
         let view = screen(&app, 80, 24, now);
         for part in [
-            "tukang  antigravity:m1",
+            "Gemini 4 Neon  0:00",
             "❯ the job",
             "only here",
             "Esc goes back",
@@ -365,7 +361,7 @@ mod tests {
         app.on_event(
             EngineEvent::LaneOpened {
                 lane: 1,
-                role: evil.into(),
+                name: evil.into(),
                 provider: ProviderId::Kiro,
                 model: Some(evil.into()),
                 title: evil.into(),
@@ -393,7 +389,7 @@ mod tests {
     #[test]
     fn long_reports_are_cut_with_a_note() {
         let (mut app, now) = app();
-        open(&mut app, 1, "tukang", now);
+        open(&mut app, 1, "Gemini 4 Neon", now);
         let summary = (0..30).map(|n| format!("- {n}\n")).collect();
         app.on_event(
             EngineEvent::LaneClosed {
@@ -409,13 +405,10 @@ mod tests {
     #[test]
     fn notices_keep_their_layout_and_diffs_stand_out() {
         let (mut app, now) = app();
-        for text in [
-            "Crew\n  mandor  claude",
-            "--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y",
-        ] {
+        for text in ["Title\n  name  value", "--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y"] {
             app.on_event(EngineEvent::Notice { text: text.into() }, now);
         }
-        assert!(screen(&app, 80, 24, now).contains("     mandor  claude"));
+        assert!(screen(&app, 80, 24, now).contains("     name  value"));
         let bright = frame(&app, 80, 24, now)
             .content
             .iter()
@@ -448,7 +441,7 @@ mod tests {
             width: 40,
             thoughts: false,
         };
-        let entry = |app: &App, key| folded(app.mandor().entries.last().unwrap(), key);
+        let entry = |app: &App, key| folded(app.main().entries.last().unwrap(), key);
         assert!(Rc::ptr_eq(&entry(&app, key), &entry(&app, key)));
         let old = entry(&app, key);
         agent(&mut app, 0, text(" there"), now);

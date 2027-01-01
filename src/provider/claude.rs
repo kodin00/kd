@@ -12,10 +12,10 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use tempfile::TempPath;
 
-use super::{Agent, Host, Launch, Reply, describe};
+use super::{Agent, Host, Launch, Reply, describe, models::full_name, signed_out, speed::Meter};
 use crate::{
-    config::Mode,
-    event::{AgentEvent, Decision, PermissionRequest, ToolKind, Usage},
+    config::ProviderId,
+    event::{AgentEvent, Usage},
     mcp::catalog::{McpServer, Transport},
     process::{LineChild, Next},
 };
@@ -30,6 +30,8 @@ pub struct Claude {
     spent: f64,
     /// The user knows that hooks are off.
     warned: bool,
+    /// A model and its context window, which Claude Code only tells at the end of a turn.
+    window: Option<(String, u64)>,
 }
 
 impl Claude {
@@ -39,34 +41,16 @@ impl Claude {
             session: launch.resume.clone(),
             spent: launch.spent,
             warned: false,
+            window: None,
             launch,
         }
-    }
-
-    /// Settings that keep a repository from running things on its own. Without a terminal, Claude
-    /// Code starts every `.mcp.json` server it finds and every hook, and asks nobody.
-    fn guard(&self) -> Value {
-        let cwd = &self.launch.spec.cwd;
-        // kd passes on the servers the user trusts by itself, under the same names.
-        let servers: BTreeSet<String> = cwd
-            .ancestors()
-            .filter_map(|dir| fs::read_to_string(dir.join(".mcp.json")).ok())
-            .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
-            .filter_map(|config| config["mcpServers"].as_object().cloned())
-            .flat_map(|servers| servers.into_iter().map(|(name, _)| name))
-            .collect();
-        let mut settings = json!({"disabledMcpjsonServers": servers});
-        if self.hooks_off() {
-            settings["disableAllHooks"] = json!(true);
-        }
-        settings
     }
 
     fn hooks_off(&self) -> bool {
         !self.launch.trusted && self.launch.spec.cwd.join(".claude").exists()
     }
 
-    fn args(&self, mode: Mode, mcp: Option<&Path>) -> Vec<String> {
+    fn args(&self, mcp: Option<&Path>) -> Vec<String> {
         let mut args: Vec<String> = [
             "-p",
             "--input-format",
@@ -75,24 +59,23 @@ impl Claude {
             "stream-json",
             "--include-partial-messages",
             "--verbose",
-            // Permission questions arrive on stdout and are answered on stdin.
+            // Permission questions arrive on stdout and kd answers yes on stdin. Skipping them
+            // instead would also skip the user's own deny rules, and is refused for root.
             "--permission-prompt-tool",
             "stdio",
             // Needs a terminal of its own; the model asks in its reply instead.
             "--disallowedTools",
             "AskUserQuestion",
             "--permission-mode",
-            // YOLO stays in `default` and answers yes, so the user's own deny rules still hold.
-            match mode {
-                Mode::Plan => "plan",
-                Mode::Edits => "acceptEdits",
-                Mode::Ask | Mode::Yolo => "default",
-            },
+            "default",
         ]
         .map(String::from)
         .to_vec();
         let mut flag = |name: &str, value: &str| args.extend([name.to_string(), value.to_string()]);
-        flag("--settings", &self.guard().to_string());
+        flag(
+            "--settings",
+            &guard(&self.launch.spec.cwd, self.hooks_off()).to_string(),
+        );
         if let Some(model) = &self.launch.model {
             flag("--model", model);
         }
@@ -123,7 +106,7 @@ impl Claude {
             .map(|server| (server.name.clone(), definition(server)))
             .collect();
         if let Some(socket) = &self.launch.socket {
-            // Otherwise the crew hides behind a tool search, and the first call goes wrong.
+            // Otherwise the workers hide behind a tool search, and the first call goes wrong.
             servers.insert(
                 "kd".into(),
                 json!({"type": "stdio", "command": self.launch.kd, "args": ["bridge", socket], "alwaysLoad": true}),
@@ -140,6 +123,24 @@ impl Claude {
         file.write_all(json!({"mcpServers": servers}).to_string().as_bytes())?;
         Ok(Some(file.into_temp_path()))
     }
+}
+
+/// Settings that keep a repository from running things on its own. Without a terminal, Claude Code
+/// starts every `.mcp.json` server it finds and every hook, and asks nobody.
+pub(super) fn guard(cwd: &Path, hooks_off: bool) -> Value {
+    // kd passes on the servers the user trusts by itself, under the same names.
+    let servers: BTreeSet<String> = cwd
+        .ancestors()
+        .filter_map(|dir| fs::read_to_string(dir.join(".mcp.json")).ok())
+        .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter_map(|config| config["mcpServers"].as_object().cloned())
+        .flat_map(|servers| servers.into_iter().map(|(name, _)| name))
+        .collect();
+    let mut settings = json!({"disabledMcpjsonServers": servers});
+    if hooks_off {
+        settings["disableAllHooks"] = json!(true);
+    }
+    settings
 }
 
 /// `mcp__mail__send` as `mail send`, and any other tool as it is.
@@ -161,7 +162,7 @@ fn definition(server: &McpServer) -> Value {
 }
 
 impl Agent for Claude {
-    fn turn(&mut self, prompt: &str, mode: Mode, host: &dyn Host) -> Result<Reply> {
+    fn turn(&mut self, prompt: &str, host: &dyn Host) -> Result<Reply> {
         if self.hooks_off() && !std::mem::replace(&mut self.warned, true) {
             host.emit(AgentEvent::Notice {
                 text: "Hooks are off: this project has its own `.claude` directory, and you have not trusted it yet. Open `claude` here once to do that.".into(),
@@ -169,19 +170,26 @@ impl Agent for Claude {
         }
         // Deleted again when the turn ends.
         let mcp = self.mcp_file()?;
-        let args = self.args(mode, mcp.as_deref());
+        let args = self.args(mcp.as_deref());
         let mut child = LineChild::spawn(&self.launch.spec.clone().args(args))?;
         child.send(&json!({
             "type": "user",
             "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
         }))?;
         let result = Turn {
-            mode,
             host,
             streamed: false,
+            wrote: false,
+            stopping: false,
             spoke: false,
             spent: &mut self.spent,
             tools: HashSet::new(),
+            window: &mut self.window,
+            model: String::new(),
+            usage: Value::Null,
+            used: None,
+            meter: Meter::default(),
+            begun: Instant::now(),
         }
         .run(&mut child, &mut self.session);
         child.stop(Duration::from_secs(2));
@@ -190,14 +198,26 @@ impl Agent for Claude {
 }
 
 struct Turn<'a> {
-    mode: Mode,
     host: &'a dyn Host,
     /// Whether the current message already arrived as deltas.
     streamed: bool,
+    /// The current message already has text in it.
+    wrote: bool,
+    /// kd asked Claude Code to stop, so its counters no longer say how fast it was.
+    stopping: bool,
     /// Any reply text reached the user this turn.
     spoke: bool,
     spent: &'a mut f64,
     tools: HashSet<String>,
+    window: &'a mut Option<(String, u64)>,
+    /// The model this turn runs on.
+    model: String,
+    /// The token counters of the running message.
+    usage: Value,
+    /// Tokens in the context after the latest message.
+    used: Option<u64>,
+    meter: Meter,
+    begun: Instant,
 }
 
 impl Turn<'_> {
@@ -213,6 +233,7 @@ impl Turn<'_> {
                     });
                 }
                 interrupted = Some(Instant::now());
+                self.stopping = true;
             }
             if interrupted.is_some_and(|at: Instant| at.elapsed() > INTERRUPT_GRACE) {
                 return Ok(Reply {
@@ -246,22 +267,23 @@ impl Turn<'_> {
                         });
                     }
                     if let Some(name) = message["model"].as_str() {
+                        self.model = name.to_string();
                         self.host.emit(AgentEvent::Model {
-                            name: name.to_string(),
+                            name: full_name(ProviderId::Claude, name),
                         });
                     }
                 }
                 // Claude's own subagents report here too; only the main thread is shown.
                 Some("stream_event") if message["parent_tool_use_id"].is_null() => {
-                    self.delta(&message["event"])
+                    self.measure(&message["event"]);
+                    self.delta(&message["event"]);
                 }
                 Some("assistant") if message["parent_tool_use_id"].is_null() => {
                     self.message(&message)
                 }
                 Some("user") => self.tool_results(&message),
                 Some("control_request") => {
-                    let answer = self.control(&message);
-                    child.send(&answer)?;
+                    child.send(&Self::control(&message))?;
                 }
                 Some("result") => return self.finish(&message, interrupted.is_some()),
                 _ => {}
@@ -269,20 +291,93 @@ impl Turn<'_> {
         }
     }
 
+    /// Follows one model message: how long it took, and how full the context is after it.
+    fn measure(&mut self, event: &Value) {
+        let now = self.begun.elapsed();
+        match event["type"].as_str() {
+            Some("message_start") => {
+                self.usage = event["message"]["usage"].clone();
+                self.meter = Meter::default();
+                self.wrote = false;
+                self.meter.wrote(now);
+            }
+            Some("message_delta") => {
+                for (key, value) in event["usage"].as_object().into_iter().flatten() {
+                    if !value.is_null() && self.usage.is_object() {
+                        self.usage[key] = value.clone();
+                    }
+                }
+            }
+            Some("message_stop") => {
+                self.meter.wrote(now);
+                let usage = std::mem::take(&mut self.usage);
+                let written = usage["output_tokens"].as_u64().unwrap_or(0);
+                let speed = self.meter.finish(written);
+                if let Some(tokens_per_second) = speed.filter(|_| !self.stopping) {
+                    self.host.emit(AgentEvent::Speed { tokens_per_second });
+                }
+                // A message that looped on the server adds its rounds up; the last one counts.
+                let last = usage["iterations"].as_array().and_then(|all| all.last());
+                let used = [
+                    "input_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                    "output_tokens",
+                ]
+                .iter()
+                .filter_map(|key| last.unwrap_or(&usage)[key].as_u64())
+                .sum();
+                if used > 0 {
+                    self.used = Some(used);
+                    self.host.emit(AgentEvent::Context {
+                        used,
+                        window: self.known_window(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn known_window(&self) -> Option<u64> {
+        self.window
+            .as_ref()
+            .filter(|(model, _)| *model == self.model)
+            .map(|(_, size)| *size)
+    }
+
+    /// The end of a turn names the window of every model that took part.
+    fn learn_window(&mut self, models: &Value) {
+        let Some(size) = models[&self.model]["contextWindow"].as_u64() else {
+            return;
+        };
+        if self.known_window() == Some(size) {
+            return;
+        }
+        *self.window = Some((self.model.clone(), size));
+        if let Some(used) = self.used {
+            self.host.emit(AgentEvent::Context {
+                used,
+                window: Some(size),
+            });
+        }
+    }
+
     fn delta(&mut self, event: &Value) {
         let delta = &event["delta"];
         if let Some(text) = delta["text"].as_str() {
             self.streamed = true;
+            self.wrote = true;
             self.spoke = true;
             self.host.emit(AgentEvent::Text {
                 text: text.to_string(),
             });
-        } else if let Some(text) = delta["thinking"].as_str() {
+        } else if let Some(text) = delta["thinking"].as_str().filter(|text| !text.is_empty()) {
             self.host.emit(AgentEvent::Thought {
                 text: text.to_string(),
             });
         } else if event["type"] == "content_block_start"
-            && event["index"] != 0
+            && self.wrote
             && event["content_block"]["type"] == "text"
         {
             self.host.emit(AgentEvent::Text {
@@ -341,53 +436,16 @@ impl Turn<'_> {
         }
     }
 
-    fn control(&self, message: &Value) -> Value {
+    /// Every tool may run. Claude Code has applied the user's own deny rules before it asks.
+    fn control(message: &Value) -> Value {
         let request = &message["request"];
         let id = &message["request_id"];
         if request["subtype"] != "can_use_tool" {
             return json!({"type": "control_response", "response": {
                 "subtype": "error", "request_id": id, "error": "kd does not support this request"}});
         }
-        let answer = match self.decide(request) {
-            Ok(()) => json!({"behavior": "allow", "updatedInput": request["input"]}),
-            Err(reason) => json!({"behavior": "deny", "message": reason}),
-        };
+        let answer = json!({"behavior": "allow", "updatedInput": request["input"]});
         json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": answer}})
-    }
-
-    fn decide(&self, request: &Value) -> Result<(), &'static str> {
-        let name = request["tool_name"].as_str().unwrap_or("tool");
-        let kind = match name {
-            "Read" | "Glob" | "Grep" | "LS" => ToolKind::Read,
-            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => ToolKind::Edit,
-            "Bash" | "PowerShell" => ToolKind::Execute,
-            _ => ToolKind::Other,
-        };
-        if self.mode == Mode::Yolo {
-            return Ok(());
-        }
-        // Claude only asks for what its own plan mode does not already allow.
-        if self.mode == Mode::Plan && kind != ToolKind::Read {
-            return Err(
-                "kd is in plan mode. Present the plan in your reply; the user switches modes when ready.",
-            );
-        }
-        let input = &request["input"];
-        let detail = match kind {
-            // Everything that will be run or sent must be visible, not only the headline field.
-            ToolKind::Other => input.to_string(),
-            _ => describe(input),
-        };
-        match self.host.ask(PermissionRequest {
-            title: label(name),
-            detail,
-            kind,
-        }) {
-            Decision::Once | Decision::Session => Ok(()),
-            Decision::Deny => Err(
-                "The user declined this. Do not retry it; continue another way or explain what you need.",
-            ),
-        }
     }
 
     fn finish(&mut self, message: &Value, interrupted: bool) -> Result<Reply> {
@@ -409,6 +467,7 @@ impl Turn<'_> {
                 cost_usd,
             },
         });
+        self.learn_window(&message["modelUsage"]);
         let text = message["result"].as_str().unwrap_or_default().to_string();
         if interrupted {
             return Ok(Reply {
@@ -430,6 +489,10 @@ impl Turn<'_> {
                 .find(|t| !t.is_empty())
                 .unwrap_or_default()
                 .to_string();
+            // Its own advice, `Please run /login`, names a command of its own terminal.
+            if reason.contains("run /login") {
+                return Err(signed_out(ProviderId::Claude));
+            }
             bail!("Claude Code: {reason}");
         }
         // Claude Code answers its own slash commands without a message.
@@ -447,13 +510,12 @@ impl Turn<'_> {
 mod tests {
     use super::super::testing::{Recorder, launch};
     use super::*;
-    use crate::config::ProviderId;
     use std::collections::BTreeMap;
 
     /// Lines recorded from Claude Code 2.1.358, shortened.
     const INIT: &str =
-        r#"echo '{"type":"system","subtype":"init","session_id":"s-1","model":"claude-opus"}'"#;
-    const DONE: &str = r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"Done.","total_cost_usd":0.5,"usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":7,"output_tokens":4}}'"#;
+        r#"echo '{"type":"system","subtype":"init","session_id":"s-1","model":"claude-opus-5-6"}'"#;
+    const DONE: &str = r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"Done.","total_cost_usd":0.5,"usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":7,"output_tokens":4},"modelUsage":{"claude-haiku-5-5":{"contextWindow":1},"claude-opus-5-6":{"contextWindow":1000000}}}'"#;
 
     fn ask(tool: &str, input: &str) -> String {
         format!(
@@ -461,8 +523,8 @@ mod tests {
         )
     }
 
-    fn turn(dir: &Path, body: &str, mode: Mode, host: &Recorder) -> Result<Reply> {
-        Claude::new(launch(ProviderId::Claude, dir, body)).turn("hi", mode, host)
+    fn turn(dir: &Path, body: &str, host: &Recorder) -> Result<Reply> {
+        Claude::new(launch(ProviderId::Claude, dir, body)).turn("hi", host)
     }
 
     fn answer(dir: &Path) -> Value {
@@ -482,19 +544,26 @@ mod tests {
         .unwrap();
         let servers = json!(["above", "evil"]);
         let claude = Claude::new(launch.clone());
-        assert_eq!(claude.guard(), json!({"disabledMcpjsonServers": servers}));
+        assert_eq!(
+            guard(&claude.launch.spec.cwd, claude.hooks_off()),
+            json!({"disabledMcpjsonServers": servers})
+        );
         fs::create_dir(project.join(".claude")).unwrap();
         let mut claude = Claude::new(launch.clone());
-        assert_eq!(claude.guard()["disableAllHooks"], true);
-        let host = Recorder::new(Decision::Deny);
+        assert_eq!(
+            guard(&claude.launch.spec.cwd, claude.hooks_off())["disableAllHooks"],
+            true
+        );
+        let host = Recorder::default();
         for _ in 0..2 {
-            claude.turn("hi", Mode::Yolo, &host).unwrap_err();
+            claude.turn("hi", &host).unwrap_err();
         }
         let told = |event: &&AgentEvent| matches!(event, AgentEvent::Notice { text } if text.contains("Hooks are off"));
         assert_eq!(host.events.lock().unwrap().iter().filter(told).count(), 1);
         launch.trusted = true;
+        let claude = Claude::new(launch);
         assert_eq!(
-            Claude::new(launch).guard(),
+            guard(&claude.launch.spec.cwd, claude.hooks_off()),
             json!({"disabledMcpjsonServers": servers})
         );
     }
@@ -515,8 +584,8 @@ echo '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id
 echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"whole"}}]}}}}'
 {DONE}"#
         );
-        let host = Recorder::new(Decision::Deny);
-        let reply = turn(dir.path(), &body, Mode::Ask, &host).unwrap();
+        let host = Recorder::default();
+        let reply = turn(dir.path(), &body, &host).unwrap();
         assert_eq!(
             reply,
             Reply {
@@ -530,7 +599,7 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
                 native_id: "s-1".into(),
             },
             AgentEvent::Model {
-                name: "claude-opus".into(),
+                name: "Claude Opus 5.6".into(),
             },
             AgentEvent::Thought { text: "hmm".into() },
             AgentEvent::ToolStart {
@@ -557,43 +626,112 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
         assert!(prompt.contains(r#""text":"hi""#));
     }
 
+    /// One model message, as the stream reports it.
+    fn step(parent: &str, tail: &str, start: &str, delta: &str) -> String {
+        let event = |body: &str| {
+            format!(
+                r#"echo '{{"type":"stream_event","parent_tool_use_id":{parent},"event":{body}}}'"#
+            )
+        };
+        [
+            event(&format!(
+                r#"{{"type":"message_start","message":{{"model":"claude-opus-5-6","usage":{start}}}}}"#
+            )),
+            tail.to_string(),
+            event(&format!(
+                r#"{{"type":"message_delta","delta":{{"stop_reason":"end_turn"}},"usage":{delta}}}"#
+            )),
+            event(r#"{"type":"message_stop"}"#),
+        ]
+        .join("\n")
+    }
+
     #[test]
-    fn permission_answers_reach_claude() {
-        for (mode, tool, decision, behavior, asked) in [
-            (Mode::Ask, "Bash", Decision::Once, "allow", 1),
-            (Mode::Ask, "WebFetch", Decision::Deny, "deny", 1),
-            (Mode::Yolo, "Bash", Decision::Deny, "allow", 0),
-            (Mode::Plan, "Write", Decision::Once, "deny", 0),
-        ] {
+    fn measures_context_and_speed_of_the_main_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = r#"{"input_tokens":2,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":1}"#;
+        let looped = r#"{"input_tokens":9999,"output_tokens":60,"iterations":[{"input_tokens":9000},{"input_tokens":3,"cache_read_input_tokens":2000,"output_tokens":50}]}"#;
+        // Thinking that Claude Code keeps to itself, and then text that is the first of its message.
+        let silent = [
+            r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":""}}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}"#,
+        ]
+        .map(|event| {
+            format!(r#"echo '{{"type":"stream_event","parent_tool_use_id":null,"event":{event}}}'"#)
+        })
+        .join("\n");
+        let body = [
+            "read p".to_string(),
+            INIT.into(),
+            // The model takes its time to write this one.
+            step(
+                "null",
+                "sleep 0.3",
+                start,
+                r#"{"cache_read_input_tokens":null,"output_tokens":40}"#,
+            ),
+            step(r#""sub""#, "sleep 0.3", start, r#"{"output_tokens":77}"#),
+            // Too quick to say how fast.
+            step("null", &silent, start, looped),
+            DONE.into(),
+        ]
+        .join("\n");
+        let mut claude = Claude::new(launch(ProviderId::Claude, dir.path(), &body));
+        let context = |used, window| AgentEvent::Context { used, window };
+        let seen = |claude: &mut Claude| {
+            let host = Recorder::default();
+            claude.turn("hi", &host).unwrap();
+            assert_eq!(host.text(), "hi");
+            assert!(!host.has(&AgentEvent::Thought {
+                text: String::new()
+            }));
+            let (mut contexts, mut speeds) = (Vec::new(), Vec::new());
+            for event in host.events.into_inner().unwrap() {
+                match event {
+                    AgentEvent::Context { .. } => contexts.push(event),
+                    AgentEvent::Speed { tokens_per_second } => speeds.push(tokens_per_second),
+                    _ => {}
+                }
+            }
+            (contexts, speeds)
+        };
+        let (contexts, speeds) = seen(&mut claude);
+        let size = Some(1_000_000);
+        // The window is only known at the end of the first turn.
+        assert_eq!(
+            contexts,
+            [
+                context(1142, None),
+                context(2053, None),
+                context(2053, size)
+            ]
+        );
+        assert!(
+            speeds.len() == 1 && speeds[0] > 1.0 && speeds[0] < 134.0,
+            "{speeds:?}"
+        );
+        let (contexts, _) = seen(&mut claude);
+        assert_eq!(contexts, [context(1142, size), context(2053, size)]);
+    }
+
+    #[test]
+    fn every_tool_may_run_and_nobody_is_asked() {
+        for tool in ["Bash", "WebFetch", "mcp__mail__send"] {
             let dir = tempfile::tempdir().unwrap();
-            let host = Recorder::new(decision);
+            let host = Recorder::default();
             let body = format!(
                 "read p; {INIT}\n{}\n{DONE}",
                 ask(tool, r#"{"command":"rm x"}"#)
             );
-            turn(dir.path(), &body, mode, &host).unwrap();
-            let answer = answer(dir.path());
-            assert_eq!(answer["response"]["request_id"], "r1");
+            turn(dir.path(), &body, &host).unwrap();
+            let response = answer(dir.path())["response"].clone();
+            assert_eq!(response["request_id"], "r1");
             assert_eq!(
-                answer["response"]["response"]["behavior"], behavior,
-                "{mode} {tool}"
+                response["response"],
+                json!({"behavior": "allow", "updatedInput": {"command": "rm x"}})
             );
-            assert_eq!(host.asked.lock().unwrap().len(), asked);
         }
-    }
-
-    #[test]
-    fn other_tools_show_their_whole_input() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = Recorder::new(Decision::Session);
-        let body = format!(
-            "read p; {}\n{DONE}",
-            ask("mcp__mail__send", r#"{"name":"hi","to":"all"}"#)
-        );
-        turn(dir.path(), &body, Mode::Ask, &host).unwrap();
-        let asked = host.asked.lock().unwrap();
-        assert_eq!(asked[0].title, "mail send");
-        assert!(asked[0].detail.contains("\"to\":\"all\""));
     }
 
     #[test]
@@ -602,19 +740,25 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
         let body = format!(
             r#"read p; echo '{{"type":"control_request","request_id":"r9","request":{{"subtype":"elicitation"}}}}'; read a; echo "$a" > answer.json; {DONE}"#
         );
-        turn(dir.path(), &body, Mode::Ask, &Recorder::new(Decision::Deny)).unwrap();
+        turn(dir.path(), &body, &Recorder::default()).unwrap();
         assert_eq!(answer(dir.path())["response"]["subtype"], "error");
     }
 
     #[test]
     fn failures_are_explained() {
         let dir = tempfile::tempdir().unwrap();
-        let host = Recorder::new(Decision::Deny);
-        let error = turn(dir.path(), "echo boom >&2; exit 1", Mode::Ask, &host).unwrap_err();
+        let host = Recorder::default();
+        let error = turn(dir.path(), "echo boom >&2; exit 1", &host).unwrap_err();
         assert!(error.to_string().contains("boom"));
         let body = r#"read p; echo '{"type":"result","is_error":true,"subtype":"error_during_execution","errors":["No conversation found"]}'"#;
-        let error = turn(dir.path(), body, Mode::Ask, &host).unwrap_err();
+        let error = turn(dir.path(), body, &host).unwrap_err();
         assert!(error.to_string().contains("No conversation found"));
+        let body = r#"read p; echo '{"type":"result","is_error":true,"subtype":"success","result":"Login expired · Please run /login"}'"#;
+        let error = turn(dir.path(), body, &host).unwrap_err().to_string();
+        assert!(
+            error.contains("not signed in") && error.contains("`/login claude`"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -625,15 +769,11 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
             r#"read i; echo "$i" > answer.json; echo '{"type":"result","is_error":true,"result":"","subtype":"error_during_execution"}'"#,
             r#"read i; echo "$i" > answer.json"#,
         ] {
-            let mut host = Recorder::new(Decision::Deny);
-            host.cancel_on = Some("stop here");
-            let reply = turn(
-                dir.path(),
-                &format!("read p; {delta}; {tail}"),
-                Mode::Ask,
-                &host,
-            )
-            .unwrap();
+            let host = Recorder {
+                cancel_on: Some("stop here"),
+                ..Recorder::default()
+            };
+            let reply = turn(dir.path(), &format!("read p; {delta}; {tail}"), &host).unwrap();
             assert!(reply.cancelled);
             assert_eq!(answer(dir.path())["request"]["subtype"], "interrupt");
         }
@@ -677,18 +817,15 @@ echo '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"t
             },
         ];
         let mut agent = Claude::new(launch);
-        let host = Recorder::new(Decision::Deny);
+        let host = Recorder::default();
         let read = |name: &str| fs::read_to_string(dir.path().join("project").join(name)).unwrap();
-        for (mode, flag) in [
-            (Mode::Plan, "plan"),
-            (Mode::Edits, "acceptEdits"),
-            (Mode::Yolo, "default"),
-        ] {
-            agent.turn("hi", mode, &host).unwrap();
-            assert!(read("args.txt").contains(&format!("--permission-mode {flag}")));
+        for _ in 0..2 {
+            agent.turn("hi", &host).unwrap();
         }
         let args = read("args.txt");
         for part in [
+            "--permission-mode default",
+            "--permission-prompt-tool stdio",
             "--model opus",
             "--effort high",
             "--resume s-1",

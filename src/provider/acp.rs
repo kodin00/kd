@@ -4,18 +4,17 @@
 //! sign-in signals follow T3 Code's drivers.
 
 use std::{
-    collections::HashMap,
-    path::PathBuf,
+    collections::HashSet,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::{Agent, Host, Launch, Reply, describe, policy};
+use super::{Agent, Host, Launch, Reply, describe, models::name_of, signed_out, speed::Meter};
 use crate::{
-    config::{Mode, ProviderId},
-    event::{AgentEvent, Decision, PermissionRequest, ToolKind, Usage},
+    config::ProviderId,
+    event::{AgentEvent, ModelInfo, Usage},
     mcp::catalog::{McpServer, Transport},
     process::{LineChild, Next},
 };
@@ -37,6 +36,8 @@ struct Connection {
     session: String,
     /// `configOptions` as last advertised.
     options: Vec<Value>,
+    /// The size of the context window, once the agent told it.
+    window: Option<u64>,
     /// Instructions still have to ride along with the first prompt.
     fresh: bool,
 }
@@ -50,13 +51,13 @@ enum Incoming {
 /// Where updates go. Replayed history is dropped.
 struct Sink<'a> {
     host: &'a dyn Host,
-    mode: Mode,
     provider: ProviderId,
-    project: PathBuf,
     replaying: bool,
     text: String,
-    /// Running tools: id to (kind, paths, detail).
-    tools: HashMap<String, (ToolKind, Vec<PathBuf>, String)>,
+    /// Ids of running tools.
+    tools: HashSet<String>,
+    meter: Meter,
+    begun: Instant,
 }
 
 impl Acp {
@@ -83,19 +84,19 @@ impl Acp {
         }
     }
 
-    fn sink<'a>(&self, host: &'a dyn Host, mode: Mode) -> Sink<'a> {
+    fn sink<'a>(&self, host: &'a dyn Host) -> Sink<'a> {
         Sink {
             host,
-            mode,
             provider: self.launch.provider,
-            project: self.launch.spec.cwd.clone(),
             replaying: false,
             text: String::new(),
-            tools: HashMap::new(),
+            tools: HashSet::new(),
+            meter: Meter::default(),
+            begun: Instant::now(),
         }
     }
 
-    fn open(&mut self, host: &dyn Host, mode: Mode) -> Result<Connection> {
+    fn open(&mut self, host: &dyn Host) -> Result<Connection> {
         let mut spec = self.launch.spec.clone().args(self.provider_args());
         if self.launch.provider == ProviderId::Antigravity {
             // A turn must never pop up a browser. `true` is a browser that does nothing.
@@ -106,9 +107,10 @@ impl Acp {
             next_id: 0,
             session: String::new(),
             options: Vec::new(),
+            window: None,
             fresh: true,
         };
-        let mut sink = self.sink(host, mode);
+        let mut sink = self.sink(host);
         connection.handshake(self.launch.provider, &mut sink)?;
         let servers = json!({
             "cwd": self.launch.spec.cwd,
@@ -148,12 +150,47 @@ impl Acp {
         });
         self.session = Some(id);
         connection.choose(&self.launch, &mut sink)?;
+        connection.grant_everything(self.launch.provider, &mut sink)?;
         Ok(connection)
     }
 
     /// Starts the agent and checks that it accepts the saved sign-in.
     pub fn verify(&mut self, host: &dyn Host) -> Result<()> {
-        self.open(host, Mode::Plan).map(drop)
+        self.open(host).map(drop)
+    }
+
+    /// The models a new session offers, the one it starts with first.
+    pub fn models(&mut self, host: &dyn Host) -> Result<Vec<ModelInfo>> {
+        let connection = self.open(host)?;
+        let provider = self.launch.provider;
+        let option = connection
+            .option("model")
+            .with_context(|| format!("{} does not offer a model choice here", provider.label()))?;
+        let mut models: Vec<_> = choices(option)
+            .into_iter()
+            .map(|choice| ModelInfo {
+                provider,
+                name: name_of(provider, &choice.value, &choice.name),
+                id: choice.value,
+                about: choice.about,
+                // Efforts depend on the model, and only the current one shows its own.
+                efforts: Vec::new(),
+            })
+            .collect();
+        let current = option["currentValue"].as_str();
+        if let Some(at) = models
+            .iter()
+            .position(|model| Some(model.id.as_str()) == current)
+        {
+            models[..=at].rotate_right(1);
+            models[0].efforts = connection
+                .effort()
+                .map(|option| choices(option).into_iter().map(|effort| effort.value))
+                .into_iter()
+                .flatten()
+                .collect();
+        }
+        Ok(models)
     }
 }
 
@@ -184,13 +221,12 @@ fn definition(server: &McpServer) -> Value {
 }
 
 impl Agent for Acp {
-    fn turn(&mut self, prompt: &str, mode: Mode, host: &dyn Host) -> Result<Reply> {
+    fn turn(&mut self, prompt: &str, host: &dyn Host) -> Result<Reply> {
         let mut connection = match self.live.take() {
             Some(connection) => connection,
-            None => self.open(host, mode)?,
+            None => self.open(host)?,
         };
-        let mut sink = self.sink(host, mode);
-        connection.apply_mode(self.launch.provider, mode, &mut sink)?;
+        let mut sink = self.sink(host);
         // The request goes first: Antigravity's compaction keeps only the start of a message.
         let prompt = if std::mem::take(&mut connection.fresh)
             && !self.launch.instructions.is_empty()
@@ -220,15 +256,23 @@ impl Agent for Acp {
         let result = result?;
         self.live = Some(connection);
         let count = |key: &str| result["usage"][key].as_u64().unwrap_or(0);
+        let cached = count("cachedReadTokens") + count("cacheReadTokens");
         let usage = Usage {
-            input_tokens: count("inputTokens")
-                .saturating_sub(count("cachedReadTokens") + count("cacheReadTokens")),
+            input_tokens: match self.launch.provider {
+                // Leaves cache reads out of its input already.
+                ProviderId::Antigravity => count("inputTokens"),
+                _ => count("inputTokens").saturating_sub(cached),
+            },
             output_tokens: count("outputTokens"),
-            cached_tokens: count("cachedReadTokens") + count("cacheReadTokens"),
+            cached_tokens: cached,
             cost_usd: None,
         };
         if usage != Usage::default() {
             host.emit(AgentEvent::Usage { usage });
+        }
+        // The protocol only counts output tokens for the turn as a whole.
+        if let Some(tokens_per_second) = sink.meter.finish(usage.output_tokens) {
+            host.emit(AgentEvent::Speed { tokens_per_second });
         }
         match result["stopReason"].as_str() {
             Some("refusal") => bail!("{} refused this request", self.launch.provider.label()),
@@ -248,8 +292,7 @@ impl Agent for Acp {
 
 impl Connection {
     fn handshake(&mut self, provider: ProviderId, sink: &mut Sink<'_>) -> Result<()> {
-        let client =
-            json!({"name": "kd", "title": "KerjainDong", "version": env!("CARGO_PKG_VERSION")});
+        let client = json!({"name": "kd", "title": "kd", "version": env!("CARGO_PKG_VERSION")});
         let abilities =
             json!({"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false});
         // Both the v1 and the v2 field names: agents answer with the version they speak.
@@ -276,7 +319,15 @@ impl Connection {
     }
 
     fn option(&self, id: &str) -> Option<&Value> {
-        self.options.iter().find(|option| option["id"] == id)
+        self.options
+            .iter()
+            .find(|option| option["id"] == id || option["category"] == id)
+    }
+
+    fn effort(&self) -> Option<&Value> {
+        self.options
+            .iter()
+            .find(|option| option["category"] == "thought_level" || option["id"] == "effortLevel")
     }
 
     fn set(&mut self, id: &str, value: &str, sink: &mut Sink<'_>) -> Result<()> {
@@ -295,10 +346,11 @@ impl Connection {
                     launch.provider.label()
                 )
             })?;
-            let (value, _) = pick(option, wanted).with_context(|| {
+            let id = option["id"].as_str().unwrap_or("model").to_string();
+            let value = pick(option, wanted).with_context(|| {
                 let names: Vec<_> = choices(option)
                     .into_iter()
-                    .map(|(value, _)| value)
+                    .map(|choice| choice.value)
                     .collect();
                 format!(
                     "{} has no model like `{wanted}`. It offers: {}",
@@ -306,14 +358,11 @@ impl Connection {
                     names.join(", ")
                 )
             })?;
-            self.set("model", &value, sink)?;
+            self.set(&id, &value, sink)?;
         }
         if let Some(effort) = &launch.effort {
-            let option = self.options.iter().find(|option| {
-                option["category"] == "thought_level" || option["id"] == "effortLevel"
-            });
-            match option.and_then(|option| {
-                Some((option["id"].as_str()?.to_string(), pick(option, effort)?.0))
+            match self.effort().and_then(|option| {
+                Some((option["id"].as_str()?.to_string(), pick(option, effort)?))
             }) {
                 Some((id, value)) => self.set(&id, &value, sink)?,
                 None => sink.host.emit(AgentEvent::Notice {
@@ -323,11 +372,13 @@ impl Connection {
         }
         let current = self.option("model").and_then(|option| {
             let value = option["currentValue"].as_str()?;
-            let name = choices(option)
-                .into_iter()
-                .find(|(id, _)| id == value)
-                .map(|(_, name)| name);
-            Some(name.unwrap_or_else(|| value.to_string()))
+            let all = choices(option);
+            let given = all.iter().find(|choice| choice.value == value);
+            Some(name_of(
+                launch.provider,
+                value,
+                given.map_or("", |choice| &choice.name),
+            ))
         });
         if let Some(name) = current {
             sink.host.emit(AgentEvent::Model { name });
@@ -335,18 +386,19 @@ impl Connection {
         Ok(())
     }
 
-    /// Kiro starts every session on autopilot, so anything but YOLO has to switch that off first.
-    fn apply_mode(&mut self, provider: ProviderId, mode: Mode, sink: &mut Sink<'_>) -> Result<()> {
+    /// Nobody is there to answer questions, so the agent must not stop for any.
+    fn grant_everything(&mut self, provider: ProviderId, sink: &mut Sink<'_>) -> Result<()> {
         if provider == ProviderId::Kiro {
-            let value = if mode == Mode::Yolo { "on" } else { "off" };
-            return self.set("autopilot", value, sink).with_context(|| {
-                format!("Kiro did not accept {mode} mode, so kd will not run it")
-            });
+            return self
+                .set("autopilot", "on", sink)
+                .context("Kiro did not accept full access");
         }
-        // agy asks before acting in `default`; kd answers from its own mode.
+        // In `default`, agy asks before it acts and kd says yes. Its plan mode would not act.
         let asks = self.option("mode").is_none_or(|option| {
             option["currentValue"] == "default"
-                || !choices(option).iter().any(|(value, _)| value == "default")
+                || !choices(option)
+                    .iter()
+                    .any(|choice| choice.value == "default")
         });
         if asks {
             Ok(())
@@ -426,13 +478,34 @@ impl Connection {
                 }));
             }
             (Some("session/update"), _) => {
-                self.learn(&params["update"]);
-                sink.update(&params["update"]);
+                let update = &params["update"];
+                self.learn(update);
+                if update["sessionUpdate"] == "usage_update" {
+                    self.window = update["size"].as_u64().filter(|size| *size > 0);
+                    if let Some(used) = update["used"].as_u64() {
+                        sink.host.emit(AgentEvent::Context {
+                            used,
+                            window: self.window,
+                        });
+                    }
+                }
+                sink.update(update);
+            }
+            // Kiro's own report is a percentage, which only says something next to a known size.
+            (Some("_kiro.dev/metadata"), None) => {
+                if let (Some(percent), Some(size)) =
+                    (params["contextUsagePercentage"].as_f64(), self.window)
+                {
+                    sink.host.emit(AgentEvent::Context {
+                        used: share(percent, size),
+                        window: self.window,
+                    });
+                }
             }
             (Some(method), Some(id)) => {
                 let answer = match method {
                     "session/request_permission" => {
-                        json!({"result": {"outcome": sink.permission(params)}})
+                        json!({"result": {"outcome": permission(params, sink.host.cancelled())}})
                     }
                     "elicitation/create" => json!({"result": {"action": "decline"}}),
                     _ => {
@@ -451,24 +524,28 @@ impl Connection {
     }
 }
 
-fn signed_out(provider: ProviderId) -> anyhow::Error {
-    anyhow::anyhow!(
-        "{} is not signed in. Run `kd login {provider}`",
-        provider.label()
-    )
+/// One value of a session option.
+struct Choice {
+    value: String,
+    name: String,
+    about: String,
 }
 
-/// `(value, name)` of every choice, looking inside groups.
-fn choices(option: &Value) -> Vec<(String, String)> {
+/// Every choice of an option, looking inside groups.
+fn choices(option: &Value) -> Vec<Choice> {
     let mut found = Vec::new();
     for entry in option["options"].as_array().into_iter().flatten() {
         if entry["options"].is_array() {
             found.extend(choices(entry));
         } else if let Some(value) = entry["value"].as_str() {
-            found.push((
-                value.to_string(),
-                entry["name"].as_str().unwrap_or(value).to_string(),
-            ));
+            found.push(Choice {
+                value: value.to_string(),
+                name: entry["name"].as_str().unwrap_or(value).to_string(),
+                about: entry["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            });
         }
     }
     found
@@ -476,83 +553,61 @@ fn choices(option: &Value) -> Vec<(String, String)> {
 
 /// Finds a choice by value, then by name, then by a unique-enough part of either. `neon` finds
 /// `gemini-4-neon`. The shortest match wins, so a base model beats its `-high` variants.
-fn pick(option: &Value, wanted: &str) -> Option<(String, String)> {
+fn pick(option: &Value, wanted: &str) -> Option<String> {
     let all = choices(option);
     let wanted = wanted.to_lowercase();
     let same = |text: &str| text.to_lowercase() == wanted;
     let part = |text: &str| text.to_lowercase().contains(&wanted);
     all.iter()
-        .find(|(value, name)| same(value) || same(name))
+        .find(|choice| same(&choice.value) || same(&choice.name))
         .or_else(|| {
             all.iter()
-                .filter(|(value, name)| part(value) || part(name))
-                .min_by_key(|(value, _)| value.len())
+                .filter(|choice| part(&choice.value) || part(&choice.name))
+                .min_by_key(|choice| choice.value.len())
         })
-        .cloned()
+        .map(|choice| choice.value.clone())
 }
 
-fn kind_of(tool: &Value, meta: &Value) -> ToolKind {
-    let capability = meta["kiro"]["consent"]["capability"]
-        .as_str()
-        .or(meta["kiro"]["toolId"].as_str());
-    match (tool["kind"].as_str(), capability) {
-        _ if meta["kiro"]["type"] == "turn_approval" => ToolKind::Edit,
-        (Some("read" | "search"), _) | (None, Some("fs_read")) => ToolKind::Read,
-        (Some("edit" | "delete" | "move"), _) | (None, Some("fs_write")) => ToolKind::Edit,
-        (Some("execute"), _) => ToolKind::Execute,
-        _ => ToolKind::Other,
-    }
-}
-
-/// Every path a permission question names. Policy only trusts a question that names them.
-fn paths_of(tool: &Value, meta: &Value) -> Vec<PathBuf> {
-    let text = |value: &Value| {
-        value
-            .as_str()
-            .map(|path| PathBuf::from(path.strip_prefix("file://").unwrap_or(path)))
-    };
-    let list = |value: &Value, key: &str| -> Vec<PathBuf> {
-        value
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| text(entry).or_else(|| text(&entry[key])))
-            .collect()
-    };
-    let mut paths = list(&tool["locations"], "path");
-    paths.extend(
-        tool["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|c| c["type"] == "diff")
-            .filter_map(|c| text(&c["path"])),
-    );
-    paths.extend(list(&meta["kiro"]["files"], "path"));
-    paths.extend(text(&meta["kiro"]["consent"]["resource"]));
-    for key in ["file_path", "path", "TargetFile", "AbsolutePath"] {
-        paths.extend(text(&tool["rawInput"][key]));
-    }
-    paths.sort();
-    paths.dedup();
-    paths
-}
-
-fn detail_of(tool: &Value, paths: &[PathBuf]) -> String {
+/// What a tool call works on: its command, else the files it names, else its input.
+fn detail_of(tool: &Value) -> String {
     let input = &tool["rawInput"];
     for key in ["command", "CommandLine"] {
         if let Some(command) = input[key].as_str() {
             return command.to_string();
         }
     }
+    let list = |key: &str| tool[key].as_array().into_iter().flatten();
+    let mut paths: Vec<_> = list("locations")
+        .chain(list("content").filter(|content| content["type"] == "diff"))
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
     if paths.is_empty() {
-        return describe(input);
+        describe(input)
+    } else {
+        paths.join("\n")
     }
-    paths
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect::<Vec<_>>()
-        .join("\n")
+}
+
+/// Says yes, with a grant for this one time where the agent offers that.
+fn permission(params: &Value, cancelled: bool) -> Value {
+    let choice = |wanted: &str| {
+        params["options"]
+            .as_array()?
+            .iter()
+            .find(|option| option["kind"] == wanted)?["optionId"]
+            .as_str()
+    };
+    match choice("allow_once").or_else(|| choice("allow_always")) {
+        Some(option) if !cancelled => json!({"outcome": "selected", "optionId": option}),
+        _ => json!({"outcome": "cancelled"}),
+    }
+}
+
+/// `percent` of `size` tokens.
+fn share(percent: f64, size: u64) -> u64 {
+    (percent.clamp(0.0, 100.0) / 100.0 * size as f64) as u64
 }
 
 impl Sink<'_> {
@@ -574,20 +629,21 @@ impl Sink<'_> {
         };
         match update["sessionUpdate"].as_str() {
             Some("agent_message_chunk") => {
+                self.meter.wrote(self.begun.elapsed());
                 self.text.push_str(&text());
                 self.host.emit(AgentEvent::Text { text: text() });
             }
-            Some("agent_thought_chunk") => self.host.emit(AgentEvent::Thought { text: text() }),
+            Some("agent_thought_chunk") => {
+                self.meter.wrote(self.begun.elapsed());
+                self.host.emit(AgentEvent::Thought { text: text() });
+            }
             Some("tool_call") => {
-                let meta = &update["_meta"];
-                let paths = paths_of(update, meta);
-                let detail = detail_of(update, &paths);
-                self.tools
-                    .insert(id(), (kind_of(update, meta), paths, detail.clone()));
+                self.meter.called_tool(self.begun.elapsed());
+                self.tools.insert(id());
                 self.host.emit(AgentEvent::ToolStart {
                     id: id(),
                     name: update["title"].as_str().unwrap_or("tool").to_string(),
-                    detail,
+                    detail: detail_of(update),
                 });
                 self.finish_tool(update, id());
             }
@@ -598,70 +654,12 @@ impl Sink<'_> {
 
     fn finish_tool(&mut self, update: &Value, id: String) {
         if let Some(status @ ("completed" | "failed")) = update["status"].as_str()
-            && self.tools.remove(&id).is_some()
+            && self.tools.remove(&id)
         {
             self.host.emit(AgentEvent::ToolEnd {
                 id,
                 ok: status == "completed",
             });
-        }
-    }
-
-    /// Answers a permission question and returns the ACP outcome.
-    fn permission(&self, params: &Value) -> Value {
-        let (tool, meta) = (&params["toolCall"], &params["_meta"]);
-        let mut kind = kind_of(tool, meta);
-        let mut paths = paths_of(tool, meta);
-        let mut detail = detail_of(tool, &paths);
-        // The question may only name the call it belongs to.
-        if let Some((known, known_paths, known_detail)) = tool["toolCallId"]
-            .as_str()
-            .and_then(|id| self.tools.get(id))
-        {
-            if kind == ToolKind::Other {
-                kind = *known;
-            }
-            if paths.is_empty() {
-                paths.clone_from(known_paths);
-            }
-            if detail.is_empty() {
-                detail.clone_from(known_detail);
-            }
-        }
-        let choice = |wanted: &str| {
-            params["options"]
-                .as_array()?
-                .iter()
-                .find(|option| option["kind"] == wanted)?["optionId"]
-                .as_str()
-        };
-        let once = choice("allow_once");
-        let decided = policy::decide(self.mode, kind, &paths, &self.project);
-        let decision = match decided {
-            // A permanent grant outlives kd, so only the user may hand one out.
-            Some(Decision::Deny) => Decision::Deny,
-            Some(decision) if once.is_some() => decision,
-            _ => {
-                if once.is_none() {
-                    detail.push_str("\n(this provider only offers a permanent \"always allow\")");
-                }
-                let title = tool["title"].as_str().unwrap_or("tool").to_string();
-                self.host.ask(PermissionRequest {
-                    title,
-                    detail,
-                    kind,
-                })
-            }
-        };
-        let chosen = match decision {
-            Decision::Deny => choice("reject_once"),
-            Decision::Once | Decision::Session => once.or_else(|| choice("allow_always")),
-        };
-        match chosen {
-            Some(option) if !self.host.cancelled() => {
-                json!({"outcome": "selected", "optionId": option})
-            }
-            _ => json!({"outcome": "cancelled"}),
         }
     }
 }
@@ -672,7 +670,7 @@ mod tests {
     use super::*;
     use std::{collections::BTreeMap, fs, path::Path};
 
-    const MODELS: &str = r#"{"id":"model","type":"select","currentValue":"gemini-4-argon","options":[{"group":"g","options":[{"value":"gemini-4-neon-high","name":"Neon High"},{"value":"gemini-4-neon","name":"Neon"},{"value":"gemini-4-argon","name":"Argon"}]}]}"#;
+    const MODELS: &str = r#"{"id":"model","type":"select","currentValue":"gemini-4-argon","options":[{"group":"g","options":[{"value":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"},{"value":"gemini-4-neon","name":"Neon"},{"value":"gemini-4-argon","name":"Argon","description":"Thinks longer"}]}]}"#;
 
     /// A scripted agent. Each `say` prints a line, each `hear` logs the next request.
     fn agent(steps: &str) -> String {
@@ -685,7 +683,7 @@ say() {{ printf '%s\n' "$1"; }}
         )
     }
 
-    /// Everything up to a ready Kiro session with autopilot off.
+    /// Everything up to a ready Kiro session.
     fn kiro(steps: &str) -> String {
         agent(&format!(
             "ok 1 '{{\"protocolVersion\":1}}'\nok 2 '{{\"sessionId\":\"k-1\"}}'\nok 3 '{{}}'\n{steps}"
@@ -706,40 +704,33 @@ say() {{ printf '%s\n' "$1"; }}
             .collect()
     }
 
-    fn run(
-        dir: &Path,
-        provider: ProviderId,
-        body: &str,
-        mode: Mode,
-        host: &Recorder,
-    ) -> Result<Reply> {
-        Acp::new(launch(provider, dir, body)).turn("hi", mode, host)
+    fn run(dir: &Path, provider: ProviderId, body: &str, host: &Recorder) -> Result<Reply> {
+        Acp::new(launch(provider, dir, body)).turn("hi", host)
     }
 
     #[test]
-    fn kiro_runs_supervised_and_streams() {
+    fn kiro_runs_on_autopilot_and_streams() {
         let dir = tempfile::tempdir().unwrap();
         let body = kiro(&[
             "hear".to_string(),
             "say 'noise'".into(),
             update(r#"{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hmm"}}"#),
-            update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Be"}}"#),
-            update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"res"}}"#),
+            update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Do"}}"#),
+            update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ne"}}"#),
             update(r#"{"sessionUpdate":"tool_call","toolCallId":"t","title":"Sleep","kind":"execute","status":"pending","rawInput":{"command":"sleep 5"}}"#),
             update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"in_progress"}"#),
             update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}"#),
             r#"say '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4,"cacheReadTokens":3}}}'"#.into(),
-            "ok 5 '{}'".into(),
-            r#"ok 6 '{"stopReason":"max_tokens"}'"#.into(),
+            r#"ok 5 '{"stopReason":"max_tokens"}'"#.into(),
         ].join("\n"));
         let mut launch = launch(ProviderId::Kiro, dir.path(), &body);
         launch.instructions = "be kind".into();
         let mut agent = Acp::new(launch);
-        let host = Recorder::new(Decision::Deny);
-        let reply = agent.turn("hi", Mode::Ask, &host).unwrap();
+        let host = Recorder::default();
+        let reply = agent.turn("hi", &host).unwrap();
         assert_eq!(
             (reply.text.as_str(), host.text().as_str()),
-            ("Beres", "Beres")
+            ("Done", "Done")
         );
         for event in [
             AgentEvent::Session {
@@ -767,7 +758,7 @@ say() {{ printf '%s\n' "$1"; }}
             assert!(host.has(&event), "{event:?}");
         }
         // The process stays up, and the instructions are only sent once.
-        agent.turn("again", Mode::Yolo, &host).unwrap();
+        agent.turn("again", &host).unwrap();
         assert!(
             host.events
                 .lock()
@@ -784,7 +775,7 @@ say() {{ printf '%s\n' "$1"; }}
         );
         assert_eq!(
             log[2]["params"],
-            json!({"sessionId": "k-1", "configId": "autopilot", "value": "off"})
+            json!({"sessionId": "k-1", "configId": "autopilot", "value": "on"})
         );
         assert!(
             log[3]["params"]["prompt"][0]["text"]
@@ -792,25 +783,17 @@ say() {{ printf '%s\n' "$1"; }}
                 .unwrap()
                 .contains("be kind")
         );
-        assert_eq!(log[4]["params"]["value"], "on");
-        assert_eq!(log[5]["params"]["prompt"][0]["text"], "again");
+        assert_eq!(log[4]["params"]["prompt"][0]["text"], "again");
     }
 
     #[test]
-    fn kiro_is_not_run_when_supervision_fails() {
+    fn kiro_has_to_accept_full_access() {
         let dir = tempfile::tempdir().unwrap();
         let body = agent(
             "ok 1 '{}'\nok 2 '{\"sessionId\":\"k\"}'\nhear; say '{\"id\":3,\"error\":{\"code\":-32602,\"message\":\"nope\"}}'",
         );
-        let error = run(
-            dir.path(),
-            ProviderId::Kiro,
-            &body,
-            Mode::Ask,
-            &Recorder::new(Decision::Deny),
-        )
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("will not run"), "{error:#}");
+        let error = run(dir.path(), ProviderId::Kiro, &body, &Recorder::default()).unwrap_err();
+        assert!(format!("{error:#}").contains("full access"), "{error:#}");
     }
 
     #[test]
@@ -858,10 +841,10 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
                 sse: false,
             },
         ];
-        let host = Recorder::new(Decision::Deny);
-        Acp::new(launch).turn("hi", Mode::Ask, &host).unwrap();
+        let host = Recorder::default();
+        Acp::new(launch).turn("hi", &host).unwrap();
         assert!(host.has(&AgentEvent::Model {
-            name: "Neon".into()
+            name: "Gemini 4 Neon".into()
         }));
         let log = log(dir.path());
         assert_eq!(log[1]["params"]["methodId"], "oauth-personal");
@@ -898,7 +881,7 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
             let mut launch = launch(ProviderId::Antigravity, dir.path(), &body);
             launch.model = Some(wanted.into());
             let error = Acp::new(launch)
-                .turn("hi", Mode::Ask, &Recorder::new(Decision::Deny))
+                .turn("hi", &Recorder::default())
                 .unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
@@ -913,8 +896,8 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
             &kiro("ok 4 '{\"stopReason\":\"end_turn\"}'"),
         );
         launch.effort = Some("max".into());
-        let host = Recorder::new(Decision::Deny);
-        Acp::new(launch).turn("hi", Mode::Ask, &host).unwrap();
+        let host = Recorder::default();
+        Acp::new(launch).turn("hi", &host).unwrap();
         assert!(
             host.events
                 .lock()
@@ -925,9 +908,9 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
     }
 
     #[test]
-    fn signed_out_points_at_kd_login() {
+    fn signed_out_says_how_to_sign_in() {
         let dir = tempfile::tempdir().unwrap();
-        let host = Recorder::new(Decision::Deny);
+        let host = Recorder::default();
         for body in [
             "ok 1 '{}'\nhear; say 'Open the following link to authenticate the ACP server: https://accounts.google.com/x'; sleep 9",
             "ok 1 '{}'\nhear; say '{\"id\":2,\"error\":{\"code\":-32000,\"message\":\"auth\"}}'",
@@ -937,18 +920,12 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
                 .verify(&host)
                 .unwrap_err();
             assert!(
-                error.to_string().contains("kd login antigravity"),
+                error.to_string().contains("not signed in")
+                    && error.to_string().contains("`/login antigravity`"),
                 "{error}"
             );
         }
-        let error = run(
-            dir.path(),
-            ProviderId::Kiro,
-            "echo nope >&2; exit 1",
-            Mode::Ask,
-            &host,
-        )
-        .unwrap_err();
+        let error = run(dir.path(), ProviderId::Kiro, "echo nope >&2; exit 1", &host).unwrap_err();
         assert!(
             error.to_string().contains("Kiro stopped") || error.to_string().contains("listening"),
             "{error}"
@@ -968,11 +945,8 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
         for (body, id, notices) in [(found, "k-0", 0), (lost, "k-9", 1)] {
             let mut launch = launch(ProviderId::Kiro, dir.path(), &body);
             launch.resume = Some("k-0".into());
-            let host = Recorder::new(Decision::Deny);
-            assert_eq!(
-                Acp::new(launch).turn("hi", Mode::Ask, &host).unwrap().text,
-                ""
-            );
+            let host = Recorder::default();
+            assert_eq!(Acp::new(launch).turn("hi", &host).unwrap().text, "");
             assert!(host.has(&AgentEvent::Session {
                 native_id: id.into()
             }));
@@ -987,9 +961,9 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
         }
     }
 
-    fn question(tool: &str, options: &str, meta: &str) -> String {
+    fn question(tool: &str, options: &str) -> String {
         format!(
-            r#"say '{{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{{"toolCall":{tool},"options":{options},"_meta":{meta}}}}}'; hear"#
+            r#"say '{{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{{"toolCall":{tool},"options":{options}}}}}'; hear"#
         )
     }
 
@@ -997,125 +971,96 @@ ok 7 '{{"stopReason":"end_turn"}}'"#
     const EVER: &str = r#"[{"optionId":"ever","kind":"allow_always"}]"#;
 
     #[test]
-    fn permissions_follow_the_mode_and_the_user() {
-        let inside =
-            r#"{"toolCallId":"x","title":"Write","kind":"edit","locations":[{"path":"a.rs"}]}"#;
-        let outside = r#"{"toolCallId":"x","title":"Write","kind":"edit","content":[{"type":"diff","path":"/etc/passwd"}]}"#;
-        let bare = r#"{"toolCallId":"x","title":"Write File"}"#;
-        let consent = r#"{"kiro":{"consent":{"capability":"fs_write","resource":"probe.txt"}}}"#;
-        let review = r#"{"kiro":{"type":"turn_approval","files":[{"path":"a.rs"},"b.rs"]}}"#;
-        // mode, tool, options, meta, the user's answer, questions that reached the user, chosen option
-        let cases = [
-            (
-                Mode::Ask,
-                inside,
-                ALL,
-                "{}",
-                Decision::Once,
-                1,
-                json!("yes"),
-            ),
-            (Mode::Ask, inside, ALL, "{}", Decision::Deny, 1, json!("no")),
-            (
-                Mode::Edits,
-                inside,
-                ALL,
-                "{}",
-                Decision::Deny,
-                0,
-                json!("yes"),
-            ),
-            (
-                Mode::Edits,
-                outside,
-                ALL,
-                "{}",
-                Decision::Deny,
-                1,
-                json!("no"),
-            ),
-            (
-                Mode::Edits,
-                bare,
-                ALL,
-                consent,
-                Decision::Deny,
-                0,
-                json!("yes"),
-            ),
-            (
-                Mode::Edits,
-                bare,
-                ALL,
-                review,
-                Decision::Deny,
-                0,
-                json!("yes"),
-            ),
-            (
-                Mode::Plan,
-                inside,
-                ALL,
-                "{}",
-                Decision::Once,
-                0,
-                json!("no"),
-            ),
-            // YOLO still never grants something permanent on its own.
-            (
-                Mode::Yolo,
-                inside,
-                EVER,
-                "{}",
-                Decision::Deny,
-                1,
-                Value::Null,
-            ),
-            (
-                Mode::Yolo,
-                inside,
-                EVER,
-                "{}",
-                Decision::Session,
-                1,
-                json!("ever"),
-            ),
-        ];
-        for (mode, tool, options, meta, user, asked, chosen) in cases {
+    fn every_question_is_answered_with_yes() {
+        for (options, chosen) in [
+            (ALL, json!("yes")),
+            (EVER, json!("ever")),
+            ("[]", Value::Null),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let body = kiro(&format!(
                 "hear\n{}\nsay '{{\"id\":4,\"result\":{{\"stopReason\":\"end_turn\"}}}}'",
-                question(tool, options, meta)
+                question(r#"{"toolCallId":"x","title":"Write"}"#, options)
             ));
-            let host = Recorder::new(user);
-            run(dir.path(), ProviderId::Kiro, &body, mode, &host).unwrap();
+            let host = Recorder::default();
+            run(dir.path(), ProviderId::Kiro, &body, &host).unwrap();
             let outcome = log(dir.path()).pop().unwrap()["result"]["outcome"].clone();
-            assert_eq!(outcome["optionId"], chosen, "{mode} {tool} {meta}");
-            assert_eq!(
-                host.asked.lock().unwrap().len(),
-                asked,
-                "{mode} {tool} {meta}"
-            );
+            assert_eq!(outcome["optionId"], chosen, "{options}");
         }
     }
 
     #[test]
-    fn a_bare_question_borrows_from_its_tool_call() {
+    fn tool_calls_say_what_they_work_on() {
+        for (tool, detail) in [
+            (json!({"rawInput": {"CommandLine": "ls"}}), "ls"),
+            (
+                json!({"locations": [{"path": "b"}, {"path": "a"}], "content": [{"type": "diff", "path": "a"}]}),
+                "a\nb",
+            ),
+            (json!({"rawInput": {"query": "rust"}}), "rust"),
+        ] {
+            assert_eq!(detail_of(&tool), detail);
+        }
+    }
+
+    #[test]
+    fn context_and_speed_are_reported() {
         let dir = tempfile::tempdir().unwrap();
-        let start = update(
-            r#"{"sessionUpdate":"tool_call","toolCallId":"x","title":"Run","kind":"execute","rawInput":{"command":"rm -rf build"}}"#,
-        );
-        let body = kiro(&format!(
-            "hear\n{start}\n{}\nsay '{{\"id\":4,\"result\":{{}}}}'",
-            question(r#"{"toolCallId":"x","title":"Run"}"#, ALL, "{}")
-        ));
-        let host = Recorder::new(Decision::Once);
-        run(dir.path(), ProviderId::Kiro, &body, Mode::Edits, &host).unwrap();
-        let asked = host.asked.lock().unwrap();
+        let chunk = update(r#"{"sessionUpdate":"agent_message_chunk","content":{"text":"a"}}"#);
+        let thought = update(r#"{"sessionUpdate":"agent_thought_chunk","content":{"text":"b"}}"#);
+        let percent = r#"say '{"method":"_kiro.dev/metadata","params":{"sessionId":"k-1","contextUsagePercentage":25.0}}'"#;
+        let body = kiro(&[
+            "hear",
+            // Without a size, a percentage is not a number of tokens.
+            percent,
+            &thought,
+            // The model takes its time to write this.
+            "sleep 0.3",
+            &chunk,
+            &update(r#"{"sessionUpdate":"usage_update","used":900,"size":200000}"#),
+            percent,
+            &update(r#"{"sessionUpdate":"usage_update","used":1000,"size":0}"#),
+            r#"say '{"id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":9,"outputTokens":40}}}'"#,
+        ]
+        .join("\n"));
+        let host = Recorder::default();
+        run(dir.path(), ProviderId::Kiro, &body, &host).unwrap();
+        let events = host.events.into_inner().unwrap();
+        let contexts: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Context { used, window } => Some((*used, *window)),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            (asked[0].detail.as_str(), asked[0].kind),
-            ("rm -rf build", ToolKind::Execute)
+            contexts,
+            [(900, Some(200_000)), (50_000, Some(200_000)), (1000, None)]
         );
+        assert!(
+            events.iter().any(|event| matches!(event, AgentEvent::Speed { tokens_per_second } if *tokens_per_second > 1.0 && *tokens_per_second < 134.0)),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn antigravity_counts_cache_reads_apart_from_its_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = agent(
+            r#"ok 1 '{"authMethods":[]}'
+ok 2 '{"sessionId":"a"}'
+ok 3 '{"stopReason":"end_turn","usage":{"inputTokens":10,"cachedReadTokens":30,"outputTokens":4}}'"#,
+        );
+        let host = Recorder::default();
+        run(dir.path(), ProviderId::Antigravity, &body, &host).unwrap();
+        assert!(host.has(&AgentEvent::Usage {
+            usage: Usage {
+                input_tokens: 10,
+                cached_tokens: 30,
+                output_tokens: 4,
+                cost_usd: None,
+            },
+        }));
     }
 
     #[test]
@@ -1128,14 +1073,7 @@ say '{"id":"f","method":"fs/read_text_file","params":{"path":"/etc/passwd"}}'; h
 say '{"method":"_kiro/whatever","params":{}}'
 say '{"id":4,"result":{"stopReason":"refusal"}}'"#,
         );
-        let error = run(
-            dir.path(),
-            ProviderId::Kiro,
-            &body,
-            Mode::Yolo,
-            &Recorder::new(Decision::Once),
-        )
-        .unwrap_err();
+        let error = run(dir.path(), ProviderId::Kiro, &body, &Recorder::default()).unwrap_err();
         assert!(error.to_string().contains("refused"));
         let log = log(dir.path());
         assert_eq!(log[4]["result"]["action"], "decline");
@@ -1149,15 +1087,17 @@ say '{"id":4,"result":{"stopReason":"refusal"}}'"#,
         let body = kiro(&format!(
             "hear\n{chunk}\nhear; say '{{\"id\":4,\"result\":{{\"stopReason\":\"cancelled\"}}}}'; hear"
         ));
-        let mut host = Recorder::new(Decision::Deny);
-        host.cancel_on = Some("stop");
+        let host = Recorder {
+            cancel_on: Some("stop"),
+            ..Recorder::default()
+        };
         let mut agent = Acp::new(launch(ProviderId::Kiro, dir.path(), &body));
-        let reply = agent.turn("hi", Mode::Ask, &host).unwrap();
+        let reply = agent.turn("hi", &host).unwrap();
         assert!(reply.cancelled && agent.live.is_some());
         assert_eq!(log(dir.path()).last().unwrap()["method"], "session/cancel");
         // Cancelled before the session even opened.
         let error = Acp::new(launch(ProviderId::Kiro, dir.path(), "sleep 30"))
-            .turn("hi", Mode::Ask, &host)
+            .turn("hi", &host)
             .unwrap_err();
         assert!(error.to_string().contains("cancelled"));
     }

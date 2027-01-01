@@ -1,5 +1,5 @@
 //! Saved sessions. The provider keeps the full conversation; kd keeps enough to find it again and
-//! to brief another provider when the orchestrator's seat changes hands.
+//! to brief another provider when the user switches to one of its models.
 
 use std::{
     fs,
@@ -12,12 +12,24 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::{config::ProviderId, event::Usage, paths::Paths};
+use crate::{
+    config::ProviderId,
+    event::{ModelInfo, Usage},
+    paths::Paths,
+};
 
 const KEEP_EXCHANGES: usize = 20;
 const KEEP_CHARS: usize = 4_000;
 
-/// One prompt and the orchestrator's answer.
+/// A model, and how hard it should think.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choice {
+    pub model: ModelInfo,
+    /// The provider's default when there is none.
+    pub effort: Option<String>,
+}
+
+/// One prompt and the answer to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exchange {
     pub prompt: String,
@@ -31,6 +43,9 @@ pub struct Session {
     /// Seconds since 1970.
     pub updated: u64,
     pub title: String,
+    /// The model the user talks to.
+    #[serde(default)]
+    pub model: Option<Choice>,
     /// Who holds the conversation, and under which id.
     pub provider: Option<ProviderId>,
     pub native_id: Option<String>,
@@ -85,6 +100,7 @@ impl Session {
             project: project.to_path_buf(),
             updated: now(),
             title: String::new(),
+            model: None,
             provider: None,
             native_id: None,
             native_cost: 0.0,
@@ -108,7 +124,7 @@ impl Session {
         self.history.drain(..extra);
     }
 
-    /// What a new orchestrator has to know to take over.
+    /// What a model of another provider has to know to take over.
     #[must_use]
     pub fn briefing(&self) -> Option<String> {
         if self.history.is_empty() {
