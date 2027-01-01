@@ -143,7 +143,10 @@ where
             if let Some((provider, method)) = app.login.take() {
                 let mut result = Ok(());
                 input.suspend(&mut || result = login(provider, method.as_deref()))?;
-                terminal.clear()?;
+                // Forgets the last frame, so the next one is drawn whole. `Terminal::clear` would
+                // ask the terminal where its cursor is, and not every one answers.
+                terminal.backend_mut().clear()?;
+                terminal.swap_buffers();
                 if !send(app.signed_in(provider, result)) {
                     return Ok(());
                 }
