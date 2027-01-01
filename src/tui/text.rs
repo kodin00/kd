@@ -52,23 +52,6 @@ pub fn one_line(text: &str) -> String {
     clean(text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Spells out everything [`clean`] would drop. For text the user has to judge before saying yes.
-#[must_use]
-pub fn reveal(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.replace("\r\n", "\n").chars() {
-        match c {
-            '\n' => out.push(c),
-            '\t' => out.push_str("    "),
-            c if hidden(c) || matches!(c, '\u{200c}' | '\u{200d}') => {
-                out.push_str(&format!("<U+{:04X}>", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Characters that are invisible or reorder what is around them.
 fn hidden(c: char) -> bool {
     c.is_control()
@@ -306,14 +289,6 @@ mod tests {
     fn tabs_expand_to_stops() {
         assert_eq!(clean("a\tb\n\tc"), "a   b\n    c");
         assert_eq!(one_line("  a\t\n b  "), "a b");
-    }
-
-    #[test]
-    fn reveal_hides_nothing() {
-        assert_eq!(
-            reveal("rm\x1b[2K -rf\u{202e}\u{200d}\r\n\tx\r"),
-            "rm<U+001B>[2K -rf<U+202E><U+200D>\n    x<U+000D>"
-        );
     }
 
     #[test]

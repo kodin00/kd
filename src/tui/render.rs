@@ -6,7 +6,6 @@ use ratatui::{
     Frame,
     buffer::Buffer,
     layout::Rect,
-    style::Modifier,
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, Widget},
 };
@@ -17,7 +16,7 @@ use super::{
     crew,
     state::{App, Item, Status},
     text::{Fold, clean, clock, count, put, truncate, width, wrap},
-    theme::{BLACK, ERR, FG, LILAC, MUTED, PURPLE, WARN, bold, ink, selected},
+    theme::{ERR, FG, MUTED, PURPLE, WARN, bold, ink, selected},
     transcript,
 };
 
@@ -84,7 +83,6 @@ pub fn render(app: &App, frame: &mut Frame, now: Instant) {
     let info = info_line(app, now);
     let at = areas(app, area, rows.len(), info.is_some());
     let buf = frame.buffer_mut();
-    buf.set_style(area, ink(FG).bg(BLACK));
 
     if at.strip.height > 0 {
         crew::strip(app, at.strip, buf);
@@ -130,7 +128,7 @@ fn welcome(app: &App, area: Rect, buf: &mut Buffer) {
     let mut lines = vec![
         Line::default(),
         Line::from(vec![
-            Span::styled("kd", bold(LILAC)),
+            Span::styled("kd", bold(PURPLE)),
             Span::styled("  KerjainDong", bold(FG)),
         ]),
         quiet(app.project.clone()),
@@ -184,7 +182,7 @@ fn info_line(app: &App, now: Instant) -> Option<Line<'static>> {
     let mut spans = Vec::new();
     if working {
         let frame = (app.clock(now).as_millis() / 90) as usize % SPINNER.len();
-        spans.push(Span::styled(format!("{} ", SPINNER[frame]), ink(LILAC)));
+        spans.push(Span::styled(format!("{} ", SPINNER[frame]), ink(PURPLE)));
     }
     spans.push(Span::styled(text, ink(FG)));
     let time = clock(lane.elapsed(now));
@@ -209,7 +207,7 @@ fn composer(
         let w = area.width.saturating_sub(4);
         text = Rect::new(area.x + 2, area.y + 1, w, area.height - 2).intersection(area);
     }
-    put(buf, text, text.x, text.y, &Line::styled("❯", bold(LILAC)));
+    put(buf, text, text.x, text.y, &Line::styled("❯", bold(PURPLE)));
     let height = usize::from(text.height);
     let first = (cursor.0 + 1).saturating_sub(height);
     let x = text.x + 2;
@@ -242,7 +240,6 @@ fn popup(app: &App, composer: Rect, buf: &mut Buffer) {
         rows as u16,
     );
     Clear.render(area, buf);
-    buf.set_style(area, ink(FG).bg(BLACK));
     let names = choices.iter().map(|c| width(&c.insert)).max().unwrap_or(0);
     let names = names.min(28);
     let first = (app.picked + 1).saturating_sub(rows);
@@ -251,7 +248,7 @@ fn popup(app: &App, composer: Rect, buf: &mut Buffer) {
         if n == app.picked {
             buf.set_style(Rect::new(area.x, y, area.width, 1), selected());
             name = selected();
-            about = selected().remove_modifier(Modifier::BOLD);
+            about = selected();
         }
         let insert = truncate(choice.insert.trim_end(), names);
         let line = Line::from(vec![
@@ -460,7 +457,7 @@ mod tests {
             frame(&app, 120, 30, now)
                 .content
                 .iter()
-                .all(|cell| matches!(cell.bg, BLACK | PURPLE))
+                .all(|cell| cell.bg == Color::Reset)
         );
         app.depth = Depth::Ansi256;
         let rgb = |color| matches!(color, Color::Rgb(..));

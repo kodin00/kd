@@ -1,39 +1,37 @@
-//! The one look: white on black with purple. Everything is drawn in truecolor, then the finished
-//! frame is brought down to what the terminal can show.
+//! The one look: the terminal's own colours with purple. Everything is drawn in truecolor, then
+//! the finished frame is brought down to what the terminal can show.
+//!
+//! The background is never painted, so every colour here has to read on black and on white.
 
 use ratatui::{
     buffer::Buffer,
     style::{Color, Modifier, Style},
 };
 
-pub const BLACK: Color = Color::Rgb(0, 0, 0);
-pub const FG: Color = Color::Rgb(237, 237, 237);
-/// Secondary text.
-pub const MUTED: Color = Color::Rgb(154, 154, 154);
-/// Rules and gutters.
-pub const RULE: Color = Color::Rgb(64, 64, 64);
-/// Borders, chips and the selection.
-pub const PURPLE: Color = Color::Rgb(91, 33, 182);
-/// The same accent where it is text, light enough to read on black.
-pub const LILAC: Color = Color::Rgb(139, 92, 246);
+/// Ordinary text, in whatever colour the terminal uses for it.
+pub const FG: Color = Color::Reset;
+/// Secondary text and rules.
+pub const MUTED: Color = Color::Rgb(124, 124, 124);
+/// The accent.
+pub const PURPLE: Color = Color::Rgb(139, 92, 246);
 /// Done.
-pub const OK: Color = Color::Rgb(34, 197, 94);
+pub const OK: Color = Color::Rgb(21, 128, 61);
 /// Needs attention.
-pub const WARN: Color = Color::Rgb(245, 158, 11);
+pub const WARN: Color = Color::Rgb(180, 83, 9);
 /// Failed.
-pub const ERR: Color = Color::Rgb(239, 68, 68);
+pub const ERR: Color = Color::Rgb(220, 38, 38);
+/// The selected row of a list, the only thing with a background.
+const SELECTED: (Color, Color) = (Color::Rgb(255, 255, 255), Color::Rgb(91, 33, 182));
 
 /// The palette's closest entries in the fixed part of the 256 colours.
-const INDEXED: [(Color, u8); 9] = [
-    (BLACK, 16),
-    (FG, 255),
-    (MUTED, 247),
-    (RULE, 238),
-    (PURPLE, 55),
-    (LILAC, 99),
-    (OK, 41),
-    (WARN, 214),
-    (ERR, 203),
+const INDEXED: [(Color, u8); 7] = [
+    (MUTED, 243),
+    (PURPLE, 99),
+    (OK, 28),
+    (WARN, 130),
+    (ERR, 160),
+    (SELECTED.0, 231),
+    (SELECTED.1, 55),
 ];
 
 /// What the terminal can show.
@@ -70,10 +68,10 @@ impl Depth {
                 cell.bg = index(cell.bg);
                 continue;
             }
-            // Without colour, chips turn into reverse video and quiet text into dim text.
-            if !matches!(cell.bg, BLACK | Color::Reset) {
+            // Without colour, the selection is reverse video and quiet text is dim.
+            if cell.bg != Color::Reset {
                 cell.modifier |= Modifier::REVERSED;
-            } else if matches!(cell.fg, MUTED | RULE) {
+            } else if cell.fg == MUTED {
                 cell.modifier |= Modifier::DIM;
             }
             cell.fg = Color::Reset;
@@ -101,10 +99,10 @@ pub const fn bold(color: Color) -> Style {
     ink(color).add_modifier(Modifier::BOLD)
 }
 
-/// White on purple: chips and whatever is selected.
+/// The selected row of a list.
 #[must_use]
 pub const fn selected() -> Style {
-    bold(FG).bg(PURPLE)
+    Style::new().fg(SELECTED.0).bg(SELECTED.1)
 }
 
 #[cfg(test)]
@@ -114,7 +112,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn text_is_readable() {
+    fn colours_read_on_dark_and_on_light_terminals() {
         let light = |color| {
             let Color::Rgb(r, g, b) = color else {
                 panic!("{color} is not part of the palette")
@@ -122,11 +120,16 @@ mod tests {
             let linear = |v: u8| (f32::from(v) / 255.0).powf(2.2);
             0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
         };
-        let contrast = |a, b| (light(a) + 0.05) / (light(b) + 0.05);
-        for color in [FG, MUTED, LILAC, OK, WARN, ERR] {
-            assert!(contrast(color, BLACK) > 4.5, "{color}");
+        let contrast = |a, b| {
+            let (a, b) = (light(a) + 0.05, light(b) + 0.05);
+            a.max(b) / a.min(b)
+        };
+        for color in [MUTED, PURPLE, OK, WARN, ERR] {
+            for ground in [Color::Rgb(0, 0, 0), Color::Rgb(255, 255, 255)] {
+                assert!(contrast(color, ground) > 4.0, "{color} on {ground}");
+            }
         }
-        assert!(contrast(FG, PURPLE) > 4.5);
+        assert!(contrast(SELECTED.0, SELECTED.1) > 7.0);
     }
 
     #[test]
@@ -155,14 +158,14 @@ mod tests {
     #[test]
     fn frames_are_rewritten_for_the_terminal() {
         let mut frame = Buffer::empty(Rect::new(0, 0, 3, 1));
-        frame.set_string(0, 0, "a", ink(MUTED).bg(BLACK));
+        frame.set_string(0, 0, "a", ink(MUTED));
         frame.set_string(1, 0, "b", selected());
         let mut same = frame.clone();
         Depth::True.apply(&mut same);
         assert_eq!(same, frame);
         let mut indexed = frame.clone();
         Depth::Ansi256.apply(&mut indexed);
-        assert_eq!(indexed[(0, 0)].fg, Color::Indexed(247));
+        assert_eq!(indexed[(0, 0)].fg, Color::Indexed(243));
         assert_eq!(indexed[(1, 0)].bg, Color::Indexed(55));
         assert_eq!(indexed[(2, 0)].fg, Color::Reset);
         Depth::Mono.apply(&mut frame);

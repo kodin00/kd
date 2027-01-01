@@ -8,6 +8,7 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
+    widgets::{Clear, Widget},
 };
 
 use super::{
@@ -15,7 +16,7 @@ use super::{
     markdown,
     state::{App, CacheKey, Entry, Item, Lane, Scroll},
     text::{Fold, clean, clock, one_line, put, truncate, width, wrap},
-    theme::{ERR, FG, LILAC, MUTED, OK, bold, ink, selected},
+    theme::{ERR, FG, MUTED, OK, PURPLE, bold, ink},
 };
 
 /// Prose wider than this is hard to read.
@@ -60,14 +61,10 @@ pub fn draw(app: &App, lane: &Lane, area: Rect, buf: &mut Buffer) {
     let below = max_top - top;
     if below > 0 {
         let text = format!(" ↓ {below} more, End to follow ");
-        let x = area.right().saturating_sub(width(&text) as u16);
-        put(
-            buf,
-            area,
-            x.max(area.x),
-            area.bottom().saturating_sub(1),
-            &Line::styled(text, selected()),
-        );
+        let size = (width(&text) as u16).min(area.width);
+        let at = Rect::new(area.right() - size, area.bottom() - 1, size, 1);
+        Clear.render(at, buf);
+        put(buf, at, at.x, at.y, &Line::styled(text, ink(PURPLE)));
     }
 }
 
@@ -98,7 +95,7 @@ fn fold(item: &Item, key: CacheKey) -> Vec<Line<'static>> {
     let width = key.width;
     let blank = || Span::raw(INDENT);
     match item {
-        Item::User(text) => marked(Span::styled("❯ ", bold(LILAC)), text, bold(FG), width),
+        Item::User(text) => marked(Span::styled("❯ ", bold(PURPLE)), text, bold(FG), width),
         Item::Text(text) => prose(text, width),
         Item::Thought(text) => {
             let style = ink(MUTED).add_modifier(Modifier::ITALIC);
@@ -113,7 +110,7 @@ fn fold(item: &Item, key: CacheKey) -> Vec<Line<'static>> {
             name, detail, ok, ..
         } => {
             let mark = match ok {
-                None => Span::styled("● ", ink(LILAC)),
+                None => Span::styled("● ", ink(PURPLE)),
                 Some(true) => Span::styled("✓ ", ink(OK)),
                 Some(false) => Span::styled("✗ ", ink(ERR)),
             };
@@ -144,7 +141,7 @@ fn fold(item: &Item, key: CacheKey) -> Vec<Line<'static>> {
                 Span::styled(format!("  {seat}"), ink(MUTED)),
             ],
             width,
-            &[Span::styled("→ ", ink(LILAC))],
+            &[Span::styled("→ ", ink(PURPLE))],
             &[blank()],
             Fold::Words,
         ),

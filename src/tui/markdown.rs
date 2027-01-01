@@ -7,7 +7,7 @@ use ratatui::{
 
 use super::{
     text::{Fold, wrap},
-    theme::{FG, LILAC, MUTED, RULE, bold, ink},
+    theme::{FG, MUTED, PURPLE, bold, ink},
 };
 
 /// Lines longer than this are data, not prose, and are not searched for marks.
@@ -56,7 +56,7 @@ impl Fence {
 }
 
 fn gutter() -> Span<'static> {
-    Span::styled("│ ", ink(RULE))
+    Span::styled("│ ", ink(MUTED))
 }
 
 fn code_line(raw: &str, lang: &str, width: usize) -> Vec<Line<'static>> {
@@ -73,7 +73,7 @@ fn code_line(raw: &str, lang: &str, width: usize) -> Vec<Line<'static>> {
 pub fn diff_line(raw: &str) -> Span<'static> {
     let color = match raw.as_bytes().first() {
         Some(b'+') => FG,
-        Some(b'@') => LILAC,
+        Some(b'@') => PURPLE,
         _ => MUTED,
     };
     Span::styled(raw.to_string(), ink(color))
@@ -92,10 +92,10 @@ fn prose(raw: &str, width: usize) -> Vec<Line<'static>> {
         return vec![Line::default()];
     }
     if let Some(title) = heading(body) {
-        return line(vec![], title, bold(LILAC));
+        return line(vec![], title, bold(PURPLE));
     }
     if is_rule(body) {
-        return vec![Line::styled("─".repeat(width), ink(RULE))];
+        return vec![Line::styled("─".repeat(width), ink(MUTED))];
     }
     if let Some(quote) = body.strip_prefix('>') {
         let spans = inline(quote.trim_start(), ink(MUTED));
@@ -178,7 +178,7 @@ fn marked(rest: &str, before: &str, base: Style) -> Option<(Vec<Span<'static>>, 
     if !ticks.is_empty()
         && let Some((code, used)) = between(&ticks, &ticks)
     {
-        return Some((vec![Span::styled(code.to_string(), ink(LILAC))], used));
+        return Some((vec![Span::styled(code.to_string(), ink(PURPLE))], used));
     }
     if let Some((strong, used)) = between("**", "**") {
         return Some((inline(strong, base.add_modifier(Modifier::BOLD)), used));
@@ -226,7 +226,7 @@ fn highlight(raw: &str) -> Vec<Span<'static>> {
         } else if word(c) {
             let len = rest.find(|c| !word(c)).unwrap_or(rest.len());
             let keyword = KEYWORDS.split(' ').any(|k| k == &rest[..len]);
-            (len, if keyword { LILAC } else { FG })
+            (len, if keyword { PURPLE } else { FG })
         } else {
             (c.len_utf8(), FG)
         };
@@ -298,7 +298,7 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::ITALIC)
         );
-        assert_eq!(style_of(text, "code").fg, Some(LILAC));
+        assert_eq!(style_of(text, "code").fg, Some(PURPLE));
         assert_eq!(
             plain(text, 90),
             ["a bold and slanted code docs (https://kd.dev) 2 * 3 * 4 **open"]
@@ -328,7 +328,7 @@ mod tests {
                 "after"
             ]
         );
-        assert_eq!(style_of(text, "fn").fg, Some(LILAC));
+        assert_eq!(style_of(text, "fn").fg, Some(PURPLE));
         assert_eq!(style_of(text, "main").fg, Some(FG));
         assert_eq!(style_of(text, "// jawaban").fg, Some(MUTED));
     }
@@ -355,7 +355,7 @@ mod tests {
     fn diffs_make_additions_stand_out() {
         let text = "```diff\n@@ -1 +1 @@\n-old\n+new\n same\n```";
         for (part, color) in [
-            ("@@ -1 +1 @@", LILAC),
+            ("@@ -1 +1 @@", PURPLE),
             ("-old", MUTED),
             ("+new", FG),
             (" same", MUTED),

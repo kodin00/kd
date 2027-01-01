@@ -14,7 +14,7 @@ use crate::event::LaneStatus;
 use super::{
     state::{App, Item, Lane, Status},
     text::{clock, one_line, put, truncate, width},
-    theme::{ERR, FG, LILAC, MUTED, OK, PURPLE, ink, selected},
+    theme::{ERR, FG, MUTED, OK, PURPLE, ink, selected},
 };
 
 /// From this width on, the workers get a box. Below it, a strip.
@@ -40,7 +40,7 @@ pub fn draw(app: &App, area: Rect, buf: &mut Buffer, now: Instant) {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(ink(PURPLE))
-        .title(Span::styled(" crew ", ink(LILAC)))
+        .title(Span::styled(" crew ", ink(PURPLE)))
         .render(area, buf);
     let clip = Rect::new(area.x + 2, area.y + 1, area.width - 4, area.height - 2);
     let board = app.board();
@@ -118,7 +118,7 @@ fn pad(text: &str, room: usize) -> String {
 fn mark(lane: &Lane) -> Span<'static> {
     match lane.status {
         Status::Idle => Span::styled("○", ink(MUTED)),
-        Status::Working => Span::styled("●", ink(LILAC)),
+        Status::Working => Span::styled("●", ink(PURPLE)),
         Status::Closed(status) => verdict(status),
     }
 }
@@ -243,7 +243,7 @@ mod tests {
         assert!(text.starts_with(" ● tukang   ✓ tukang "), "{text}");
         assert!(!text.contains("crew ─"));
         press(&mut app, KeyCode::Tab, now);
-        assert_eq!(frame(&app, 80, 24, now)[(3, 0)].bg, PURPLE);
+        assert_eq!(frame(&app, 80, 24, now)[(3, 0)].bg, selected().bg.unwrap());
         let (app, now) = busy(9);
         let text = screen(&app, 60, 24, now);
         assert!(text.lines().next().unwrap().contains("+5 more"), "{text}");
