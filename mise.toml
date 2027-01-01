@@ -6,3 +6,23 @@ lockfile = true
 
 [tools]
 rust = { version = "1.100.1", profile = "minimal", components = "clippy,rustfmt,llvm-tools-preview" }
+
+[tools."http:cargo-llvm-cov"]
+version = "0.9.4"
+bin_path = "."
+[tools."http:cargo-llvm-cov".platforms]
+linux-x64 = { url = "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v{{version}}/cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz" }
+linux-arm64 = { url = "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v{{version}}/cargo-llvm-cov-aarch64-unknown-linux-musl.tar.gz" }
+macos-x64 = { url = "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v{{version}}/cargo-llvm-cov-x86_64-apple-darwin.tar.gz" }
+macos-arm64 = { url = "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v{{version}}/cargo-llvm-cov-aarch64-apple-darwin.tar.gz" }
+
+# Upstream ships no Intel macOS build.
+[tools."http:cargo-deny"]
+version = "0.22.3"
+os = ["linux", "macos/arm64"]
+strip_components = 1
+bin_path = "."
+[tools."http:cargo-deny".platforms]
+linux-x64 = { url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/{{version}}/cargo-deny-{{version}}-x86_64-unknown-linux-musl.tar.gz" }
+linux-arm64 = { url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/{{version}}/cargo-deny-{{version}}-aarch64-unknown-linux-musl.tar.gz" }
+macos-arm64 = { url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/{{version}}/cargo-deny-{{version}}-aarch64-apple-darwin.tar.gz" }
