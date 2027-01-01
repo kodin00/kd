@@ -10,7 +10,7 @@ kd ("KerjainDong") is a Rust CLI that runs a crew of coding agents from differen
 
 | Path | Holds |
 | --- | --- |
-| `src/cli.rs` | Command line entry point |
+| `src/cli*` | The command line: `run`, `login`, `doctor` and the rest |
 | `src/config.rs` | Settings, the crew, what a project file may not set |
 | `src/paths.rs` | Every directory kd touches. Nothing else reads `HOME` or XDG variables |
 | `src/event.rs` | The contract between providers, engine and interface |
