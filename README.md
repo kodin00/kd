@@ -26,7 +26,7 @@ kd drives the official CLI of each vendor, so install the ones you want to use. 
 | --- | --- | --- |
 | Claude Code | `claude` | Claude subscription, or `--method console` / `sso` |
 | Antigravity | `agy` | Google account |
-| Kiro | `kiro-cli` | Kiro's browser login |
+| Kiro | `kiro-cli` 3.14 or newer | Kiro's browser login, or `--method device` |
 | Codex | `codex` | ChatGPT account, or `--method device` |
 
 ## The crew
@@ -59,7 +59,7 @@ kd finds what you set up in other harnesses and shares it with the whole crew.
 - **Skills** from Claude Code (plugins included), Codex, Antigravity, Kiro and the project. Type `/` to use one, or let an agent pick.
 - **MCP servers** from the same places. Run `kd mcp` to see them.
 
-A server that a repository ships does not run until you say so: `kd mcp trust <name>`. If its definition changes, kd asks again.
+A server that a repository ships does not run until you say so: `kd mcp trust <name>`. If its definition changes, kd asks again. Hooks in a repository's `.claude` directory stay off until you trust that directory in Claude Code itself, and Kiro always runs with the workspace untrusted.
 
 ## Modes
 
@@ -103,6 +103,7 @@ In `kd run` nobody is there to answer a permission prompt, so the answer is no. 
 - Needs a git repository for worktrees and undo. Without one, workers share your directory.
 - `/undo` covers files git does not ignore. It cannot take back what a command did elsewhere.
 - Antigravity has no way to ask whether you are signed in, so `kd doctor` says it does not know.
+- kd does not control what Antigravity loads from a repository by itself. Open repositories you do not know with another mandor.
 - Not on Windows. WSL should do.
 - MCP servers bundled in plugins, and OAuth logins another harness holds for a server, do not carry over.
 

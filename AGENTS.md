@@ -85,6 +85,7 @@ Look versions up. Never write one from memory.
 **Access control**
 - Everything a repository ships is untrusted: its `.kd/config.toml`, MCP servers, skills and instructions. Project config may only seat the crew. It never picks a binary, an environment variable or a mode.
 - A project MCP server does not run until the user trusts that exact definition. A changed definition asks again.
+- Vendor CLIs trust a repository when nobody is there to ask. Every driver has to switch that off: no repository hook or MCP server runs before the user said so.
 - When a permission question is unclear or nobody can answer it, the answer is no.
 - `yolo` is only ever typed by the user. No config file, model or shortcut may switch it on.
 
